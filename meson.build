@@ -1,6 +1,6 @@
 project(
   'r2garlic', 'c',
-  version: '0.1.0',
+  version: '0.1.3',
   license: 'MIT',
   default_options: [
     'c_std=c11',
@@ -16,6 +16,7 @@ add_project_arguments(
   [
     '-D_GNU_SOURCE',
     '-DGARLIC_NO_MAIN',
+    '-Wno-sign-compare',
   ],
   language: 'c',
 )
@@ -29,15 +30,39 @@ add_project_arguments(
     '-Wno-implicit-function-declaration',
     '-Wno-incompatible-pointer-types',
     '-Wno-misleading-indentation',
-    '-Wno-format',
+    '-Wno-format-security',
     '-Wno-sign-compare',
     '-Wno-cast-function-type-mismatch',
   ]),
   language: 'c',
 )
 
-r_core_dep = dependency('r_core')
+r2_fallback = find_program('r2', required: false)
+if r2_fallback.found()
+  r2_cflags = run_command(r2_fallback, '-H', 'R2_CFLAGS', check: true).stdout().strip().split()
+  r2_ldflags = run_command(r2_fallback, '-H', 'R2_LDFLAGS', check: true).stdout().strip().split()
+  r2_libs = run_command(r2_fallback, '-H', 'R2_LIBS', check: true).stdout().strip().split()
+  r2_fallback_dep = declare_dependency(
+    compile_args: r2_cflags,
+    link_args: r2_ldflags + r2_libs,
+  )
+else
+  r2_fallback_dep = declare_dependency()
+endif
+
+# Windows release ZIPs are relocatable and are not registered with pkg-config.
+# Fall back to the paths reported by r2 when pkg-config cannot find its SDK.
+r_core_dep = dependency('r_core', required: false)
+if not r_core_dep.found()
+  r_core_dep = r2_fallback_dep
+endif
 threads_dep = dependency('threads')
+
+# garlic uses htons/ntohs via winsock2.h on Windows
+ws2_dep = dependency('', required: false)
+if host_machine.system() == 'windows'
+  ws2_dep = declare_dependency(link_args: ['-lws2_32'])
+endif
 
 garlic_src = 'garlic/src'
 
@@ -210,7 +235,7 @@ libgarlic = static_library(
   'garlic',
   garlic_sources,
   include_directories: garlic_inc,
-  dependencies: threads_dep,
+  dependencies: [threads_dep, ws2_dep],
   pic: true,
 )
 
@@ -237,9 +262,11 @@ shared_library(
     'src/memstream.c',
   ),
   include_directories: garlic_inc,
+  link_args: r2_ldflags,
   dependencies: [
     r_core_dep,
     threads_dep,
+    ws2_dep,
   ],
   link_with: libgarlic,
   name_prefix: '',

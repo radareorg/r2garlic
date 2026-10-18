@@ -35,7 +35,8 @@ CFLAGS += -Isrc
 
 CFLAGS += -Wno-unused-variable -Wno-unused-function -Wno-unused-parameter
 CFLAGS += -Wno-unused-but-set-variable -Wno-implicit-function-declaration
-CFLAGS += -Wno-incompatible-pointer-types -Wno-misleading-indentation -Wno-format
+CFLAGS += -Wno-incompatible-pointer-types -Wno-misleading-indentation
+CFLAGS += -Wno-format-security
 
 LDFLAGS = -shared -fPIC $(R2_LDFLAGS) -lpthread
 
@@ -73,7 +74,39 @@ PLUGIN_OBJ  = $(PLUGIN_SRC:.c=.o)
 
 PLUGIN = core_r2garlic.$(R2_LIBEXT)
 
-.PHONY: all clean install user-install user-uninstall help
+# Binary package for r2pm -bi: plugins/ for this r2 version and platform
+# R2PM_OS/ARCH/BITS require a recent r2pm; fall back to uname when missing
+R2PM_OS_SH = $(shell r2pm -H R2PM_OS 2>/dev/null)
+R2PM_ARCH_SH = $(shell r2pm -H R2PM_ARCH 2>/dev/null)
+R2PM_BITS_SH = $(shell r2pm -H R2PM_BITS 2>/dev/null)
+ifeq ($(R2PM_OS_SH),)
+R2PM_OS_SH = $(shell uname -s | tr '[:upper:]' '[:lower:]' | sed -e s,darwin,darwin,)
+endif
+ifeq ($(R2PM_ARCH_SH),)
+ifeq ($(shell uname -m),x86_64)
+R2PM_ARCH_SH = x86
+else ifeq ($(shell uname -m),amd64)
+R2PM_ARCH_SH = x86
+else ifeq ($(shell uname -m),aarch64)
+R2PM_ARCH_SH = arm
+else ifeq ($(shell uname -m),arm64)
+R2PM_ARCH_SH = arm
+else
+R2PM_ARCH_SH = $(shell uname -m)
+endif
+endif
+ifeq ($(R2PM_BITS_SH),)
+ifeq ($(R2PM_ARCH_SH),x86)
+R2PM_BITS_SH = 64
+else ifeq ($(R2PM_ARCH_SH),arm)
+R2PM_BITS_SH = 64
+else
+R2PM_BITS_SH = $(shell getconf LONG_BIT 2>/dev/null || echo 64)
+endif
+endif
+BINDIST_ZIP = r2garlic-$(shell r2 -qv)-$(R2PM_OS_SH)-$(R2PM_ARCH_SH)-$(R2PM_BITS_SH).zip
+
+.PHONY: all bindist clean install user-install user-uninstall help
 
 all: $(PLUGIN)
 
@@ -115,12 +148,20 @@ user-uninstall:
 	rm -f $(R2_PLUGINS)/core_r2garlic.$(R2_LIBEXT)
 endif
 
+bindist: $(PLUGIN)
+	rm -rf build/bindist $(BINDIST_ZIP)
+	mkdir -p build/bindist/plugins
+	cp -f $(PLUGIN) build/bindist/plugins/
+	cd build/bindist && zip -q -r $(CURDIR)/$(BINDIST_ZIP) plugins
+	rm -rf build/bindist
+
 help:
 	@echo "r2garlic - Garlic DEX/Dalvik decompiler plugin for radare2"
 	@echo ""
 	@echo "Targets:"
 	@echo "  all            Build the plugin (default)"
 	@echo "  clean          Remove build artifacts"
+	@echo "  bindist        Create the r2pm binary package zip (plugins only)"
 	@echo "  user-install   Install plugin to radare2 user plugins directory"
 	@echo "  user-uninstall Remove plugin from radare2 user plugins directory"
 	@echo ""
@@ -133,4 +174,5 @@ help:
 	@echo "Usage:"
 	@echo "  make"
 	@echo "  make user-install"
+	@echo "  make bindist"
 	@echo "  r2 classes.dex -c 'pd:G'"
