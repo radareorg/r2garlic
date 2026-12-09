@@ -16,6 +16,7 @@
 # Downloaded Meson subprojects
 /subprojects/.wraplock
 /subprojects/garlic-*/
+/subprojects/neocanable-garlic-*/
 /subprojects/packagecache/
 
 # r2pm binary packages

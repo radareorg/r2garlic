@@ -1,5 +1,6 @@
 src/apk/apk.c
 src/apk/apk_manifest.c
+src/common/jd_context.c
 src/common/jd_progress.c
 src/common/output_error.c
 src/common/output_path.c

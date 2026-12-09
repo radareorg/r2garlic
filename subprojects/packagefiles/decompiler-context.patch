@@ -1,0 +1,2089 @@
+--- a/src/apk/apk.c
++++ b/src/apk/apk.c
+@@ -17,6 +17,4 @@
+ #include "libs/memory/mem_pool.h"
+ 
+-static int apk_progress_len = 0;
+-
+ void apk_status(jd_apk *apk)
+ {
+@@ -27,6 +25,6 @@ void apk_status(jd_apk *apk)
+     const int total = apk->added;
+     if (!jd_progress_has()) {
+-        for (int i = 0; i < apk_progress_len; i++) putchar('\b');
+-        apk_progress_len = printf("Progress : %d (%d)", done, total);
++        for (int i = 0; i < apk->progress_len; i++) putchar('\b');
++        apk->progress_len = printf("Progress : %d (%d)", done, total);
+         fflush(stdout);
+     }
+@@ -39,17 +37,14 @@ void apk_status(jd_apk *apk)
+ void apk_entry_thread_task(jd_meta_dex *meta)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     dex_analyse_in_apk_task(meta);
+ 
+-    mem_pool_free(tls->pool);
+-    tls->pool = NULL;
++    mem_scratch_leave(outer);
+ }
+ 
+ void apk_decompile_thread_task(jd_dex_task *task)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     jd_dex *dex = task->dex;
+@@ -64,6 +59,5 @@ void apk_decompile_thread_task(jd_dex_task *task)
+     }
+ 
+-    mem_pool_free(tls->pool);
+-    tls->pool = NULL;
++    mem_scratch_leave(outer);
+ 
+     apk_status(apk);
+@@ -72,6 +66,5 @@ void apk_decompile_thread_task(jd_dex_task *task)
+ void apk_smali_thread_task(jd_dex_task *task)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     jd_dex *dex = task->dex;
+@@ -85,6 +78,5 @@ void apk_smali_thread_task(jd_dex_task *task)
+     }
+ 
+-    mem_pool_free(tls->pool);
+-    tls->pool = NULL;
++    mem_scratch_leave(outer);
+ 
+     apk_status(apk);
+@@ -316,4 +308,5 @@ void apk_decompile_analyse_sources(string *sources,
+     mem_pool *pool = mem_create_pool();
+     jd_apk *apk = make_obj_in(jd_apk, pool);
++    memset(apk, 0, sizeof(*apk));
+     apk->pool = pool;
+     apk->sources = sources;
+--- a/src/apk/apk_manifest.c
++++ b/src/apk/apk_manifest.c
+@@ -7,5 +7,4 @@
+ #include <errno.h>
+ 
+-static int indent = 0;
+ 
+ static inline u2 read_uint16_le(const u1* ptr) {
+@@ -77,5 +76,5 @@ void parse_manifest_binary(FILE *stream, const u1* buffer, size_t buffer_size) {
+     axml_string_table_t str_table = { .table = NULL, .count = 0 };
+     size_t offset = 8;
+-    indent = 0;
++    int indent = 0;
+ 
+     // 字符串池
+--- a/src/common/jd_progress.c
++++ b/src/common/jd_progress.c
+@@ -1,18 +1,30 @@
+-#include "jd_progress.h"
++#include "common/jd_context.h"
+ 
+-#include <stddef.h>
+-
+-static volatile jd_progress_fn jd_progress_cb = NULL;
+-
+-void jd_progress_set(jd_progress_fn fn) {
+-    jd_progress_cb = fn;
++void jd_progress_set(jd_progress_fn fn)
++{
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->progress = fn;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+-int jd_progress_has(void) {
+-    return jd_progress_cb != NULL;
++static jd_progress_fn progress_callback(void)
++{
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    jd_progress_fn fn = context->progress;
++    pthread_mutex_unlock(&context->lock);
++    return fn;
+ }
+ 
+-void jd_progress_report(int done, int total, const char *phase) {
+-    if (jd_progress_cb)
+-        jd_progress_cb(done, total, phase);
++int jd_progress_has(void)
++{
++    return progress_callback() != NULL;
++}
++
++void jd_progress_report(int done, int total, const char *phase)
++{
++    jd_progress_fn fn = progress_callback();
++    if (fn)
++        fn(done, total, phase);
+ }
+--- a/src/common/output_error.c
++++ b/src/common/output_error.c
+@@ -4,33 +4,28 @@
+ 
+ #include "output_error.h"
++#include "common/jd_context.h"
+ #include "common/str_tools.h"
+ 
+-static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
+-static long failed = 0;
+-static int last_errno = 0;
+-static string first_path = NULL;
+-
+-static mem_pool *names = NULL;
+-
+-static void remember(string path)
++static void remember(jd_context *context, string path)
+ {
+-    if (failed != 0)
++    if (context->output_failures != 0)
+         return;
+ 
+-    last_errno = errno;
++    context->output_errno = errno;
+     if (path == NULL)
+         return;
+ 
+-    if (names == NULL)
+-        names = mem_create_pool();
+-    first_path = str_create_in(names, "%s", path);
++    if (context->error_pool == NULL)
++        context->error_pool = mem_create_pool();
++    context->first_failed_path = str_create_in(context->error_pool, "%s", path);
+ }
+ 
+ static void record(string path)
+ {
+-    pthread_mutex_lock(&error_lock);
+-    remember(path);
+-    failed++;
+-    pthread_mutex_unlock(&error_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    remember(context, path);
++    context->output_failures++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+@@ -55,19 +50,28 @@ void output_close(FILE *stream, string path)
+ bool output_had_errors(void)
+ {
+-    return failed > 0;
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    bool had_errors = context->output_failures > 0;
++    pthread_mutex_unlock(&context->lock);
++    return had_errors;
+ }
+ 
+ bool output_report(void)
+ {
+-    if (failed == 0)
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    if (context->output_failures == 0) {
++        pthread_mutex_unlock(&context->lock);
+         return false;
++    }
+ 
+     fprintf(stderr,
+             "[garlic] error: %ld file(s) could not be written (%s); the "
+             "output is incomplete\n",
+-            failed,
+-            last_errno != 0 ? strerror(last_errno) : "unknown error");
+-    if (first_path != NULL)
+-        fprintf(stderr, "[garlic] the first was %s\n", first_path);
++            context->output_failures,
++            context->output_errno != 0 ? strerror(context->output_errno) : "unknown error");
++    if (context->first_failed_path != NULL)
++        fprintf(stderr, "[garlic] the first was %s\n", context->first_failed_path);
++    pthread_mutex_unlock(&context->lock);
+     return true;
+ }
+--- a/src/common/output_path.c
++++ b/src/common/output_path.c
+@@ -4,4 +4,5 @@
+ 
+ #include "output_path.h"
++#include "common/jd_context.h"
+ #include "common/str_tools.h"
+ #include "libs/hashmap/hashmap_tools.h"
+@@ -16,23 +17,17 @@
+  * that task's pool is freed when the task ends - a key allocated from it
+  * would be a dangling pointer in here the moment the next class asked. */
+-static mem_pool *paths;
+-static hashmap *claimed;
+-static hashmap *resolved;
+-
+-static pthread_mutex_t path_lock = PTHREAD_MUTEX_INITIALIZER;
+-static pthread_once_t path_once = PTHREAD_ONCE_INIT;
+-
+-static void output_path_init(void)
++static void output_path_init(jd_context *context)
+ {
+-    paths = mem_create_pool();
+-    claimed = hashmap_init_in(paths, (hcmp_fn) s2o_cmp, 0);
+-    resolved = hashmap_init_in(paths, (hcmp_fn) s2o_cmp, 0);
++    if (context->path_pool != NULL)
++        return;
++    context->path_pool = mem_create_pool();
++    context->claimed_paths = hashmap_init_in(context->path_pool, (hcmp_fn) s2o_cmp, 0);
++    context->resolved_paths = hashmap_init_in(context->path_pool, (hcmp_fn) s2o_cmp, 0);
+ }
+ 
+-/* A copy in `paths`, lowercased, so that `Foo.java` and `foo.java` land on
+- * one key. */
+-static string folded_copy(string s)
++/* Lowercase the path so `Foo.java` and `foo.java` share one key. */
++static string folded_copy(jd_context *context, string s)
+ {
+-    string lower = str_create_in(paths, "%s", s);
++    string lower = str_create_in(context->path_pool, "%s", s);
+     for (char *p = lower; *p != '\0'; ++p)
+         *p = (char) tolower((unsigned char) *p);
+@@ -41,10 +36,10 @@ static string folded_copy(string s)
+ 
+ /* `Foo.java` and 2 make `Foo_2.java` - the extension stays last. */
+-static string suffixed(string name, int n)
++static string suffixed(jd_context *context, string name, int n)
+ {
+     char *dot = strrchr(name, '.');
+     if (dot == NULL)
+-        return str_create_in(paths, "%s_%d", name, n);
+-    return str_create_in(paths, "%.*s_%d%s",
++        return str_create_in(context->path_pool, "%s_%d", name, n);
++    return str_create_in(context->path_pool, "%.*s_%d%s",
+                          (int) (dot - name), name, n, dot);
+ }
+@@ -52,16 +47,16 @@ static string suffixed(string name, int n)
+ /* The name this file would be written as, claiming it if it is free.
+  * Called with the lock held; a returned string outlives the call. */
+-static string claim_locked(string dir, string name, bool *gave_way)
++static string claim_locked(jd_context *context, string dir, string name, bool *gave_way)
+ {
+     string exact = str_create("%s/%s", dir, name);
+-    string done = hget_s2o(resolved, exact);
++    string done = hget_s2o(context->resolved_paths, exact);
+     if (done != NULL)
+         return done;
+ 
+-    string folded = folded_copy(exact);
+-    if (hget_s2o(claimed, folded) == NULL) {
+-        string owned = str_create_in(paths, "%s", name);
+-        hset_s2o(claimed, folded, owned);
+-        hset_s2o(resolved, str_create_in(paths, "%s", exact), owned);
++    string folded = folded_copy(context, exact);
++    if (hget_s2o(context->claimed_paths, folded) == NULL) {
++        string owned = str_create_in(context->path_pool, "%s", name);
++        hset_s2o(context->claimed_paths, folded, owned);
++        hset_s2o(context->resolved_paths, str_create_in(context->path_pool, "%s", exact), owned);
+         return owned;
+     }
+@@ -72,10 +67,10 @@ static string claim_locked(string dir, string name, bool *gave_way)
+      * always resolves a pair the same way. */
+     for (int n = 2; ; ++n) {
+-        string candidate = suffixed(name, n);
+-        string candidate_key = folded_copy(
++        string candidate = suffixed(context, name, n);
++        string candidate_key = folded_copy(context,
+                 str_create("%s/%s", dir, candidate));
+-        if (hget_s2o(claimed, candidate_key) == NULL) {
+-            hset_s2o(claimed, candidate_key, candidate);
+-            hset_s2o(resolved, str_create_in(paths, "%s", exact), candidate);
++        if (hget_s2o(context->claimed_paths, candidate_key) == NULL) {
++            hset_s2o(context->claimed_paths, candidate_key, candidate);
++            hset_s2o(context->resolved_paths, str_create_in(context->path_pool, "%s", exact), candidate);
+             if (gave_way != NULL)
+                 *gave_way = true;
+@@ -87,9 +82,10 @@ static string claim_locked(string dir, string name, bool *gave_way)
+ bool output_path_reserve(string dir, string name)
+ {
+-    pthread_once(&path_once, output_path_init);
++    jd_context *context = jd_context_current();
+     bool gave_way = false;
+-    pthread_mutex_lock(&path_lock);
+-    claim_locked(dir, name, &gave_way);
+-    pthread_mutex_unlock(&path_lock);
++    pthread_mutex_lock(&context->lock);
++    output_path_init(context);
++    claim_locked(context, dir, name, &gave_way);
++    pthread_mutex_unlock(&context->lock);
+     return gave_way;
+ }
+@@ -97,8 +93,9 @@ bool output_path_reserve(string dir, string name)
+ string output_path_resolve(string dir, string name)
+ {
+-    pthread_once(&path_once, output_path_init);
+-    pthread_mutex_lock(&path_lock);
+-    string assigned = claim_locked(dir, name, NULL);
+-    pthread_mutex_unlock(&path_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    output_path_init(context);
++    string assigned = claim_locked(context, dir, name, NULL);
++    pthread_mutex_unlock(&context->lock);
+     return assigned;
+ }
+--- a/src/dalvik/dex_decompile.c
++++ b/src/dalvik/dex_decompile.c
+@@ -28,6 +28,4 @@
+ #include "common/jd_progress.h"
+ 
+-static int dex_progress_len = 0;
+-
+ void dex_status(jd_dex *dex)
+ {
+@@ -38,6 +36,6 @@ void dex_status(jd_dex *dex)
+     const int total = dex->added;
+     if (!jd_progress_has()) {
+-        for (int i = 0; i < dex_progress_len; i++) putchar('\b');
+-        dex_progress_len = printf("Progress : %d (%d)", done, total);
++        for (int i = 0; i < dex->progress_len; i++) putchar('\b');
++        dex->progress_len = printf("Progress : %d (%d)", done, total);
+         fflush(stdout);
+     }
+@@ -50,6 +48,6 @@ void dex_status(jd_dex *dex)
+ void dex_main_thread_status(jd_dex *dex)
+ {
+-    for (int i = 0; i < dex_progress_len; i++) putchar('\b');
+-    dex_progress_len = printf("Progress : %d", dex->done);
++    for (int i = 0; i < dex->progress_len; i++) putchar('\b');
++    dex->progress_len = printf("Progress : %d", dex->done);
+     fflush(stdout);
+ }
+@@ -422,5 +420,5 @@ static void dex_inner_and_anonymous_class(jd_dex *dex)
+ jd_dex* dex_init(jd_meta_dex *meta, int thread_num)
+ {
+-    jd_dex *dex = make_obj(jd_dex);
++    jd_dex *dex = make_obj_zero(jd_dex);
+     dex->meta = meta;
+     dex->classes = linit_object();
+@@ -440,5 +438,5 @@ jd_dex* dex_init(jd_meta_dex *meta, int thread_num)
+ jd_dex* dex_init_without_thread(jd_meta_dex *meta)
+ {
+-    jd_dex *dex = make_obj(jd_dex);
++    jd_dex *dex = make_obj_zero(jd_dex);
+     dex->meta = meta;
+     dex->classes = linit_object();
+@@ -453,6 +451,5 @@ jd_dex* dex_init_without_thread(jd_meta_dex *meta)
+ void dex_decompile_thread_task(jd_dex_task *task)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     jd_dex *dex = task->dex;
+@@ -464,6 +461,5 @@ void dex_decompile_thread_task(jd_dex_task *task)
+         output_close(jf->source, jf->fname);
+     }
+-    mem_pool_free(tls->pool);
+-    tls->pool = NULL;
++    mem_scratch_leave(outer);
+ 
+     dex_status(dex);
+@@ -472,6 +468,5 @@ void dex_decompile_thread_task(jd_dex_task *task)
+ void dex_smali_thread_task(jd_dex_task *task)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     jd_dex *dex = task->dex;
+@@ -485,6 +480,5 @@ void dex_smali_thread_task(jd_dex_task *task)
+         output_close(stream, dex_str_of_type_id(dex->meta, cf->class_idx));
+ 
+-    mem_pool_free(tls->pool);
+-    tls->pool = NULL;
++    mem_scratch_leave(outer);
+ 
+     dex_status(dex);
+--- a/src/dalvik/dex_dump.c
++++ b/src/dalvik/dex_dump.c
+@@ -3,5 +3,5 @@
+ #include "dex_meta_helper.h"
+ 
+-static void dexdump_method_defination(jd_meta_dex *dex,
++static void dexdump_method_defination(FILE *stream, jd_meta_dex *dex,
+                                       encoded_method *m,
+                                       dex_code_item *code,
+@@ -15,16 +15,16 @@ static void dexdump_method_defination(jd_meta_dex *dex,
+     string method_type = type == 0 ? "[direct-method]" : "[virtual-method]";
+     if (proto_id->parameters_off == 0) {
+-        printf("\t%s: %s()%s\n", method_type, method_name, str_return);
++        fprintf(stream, "\t%s: %s()%s\n", method_type, method_name, str_return);
+     } else {
+-        printf("\t%s: %s(", method_type, method_name);
++        fprintf(stream, "\t%s: %s(", method_type, method_name);
+         for (int i = 0; i < proto_id->type_list->size; ++i) {
+             dex_type_item *type_item = &proto_id->type_list->list[i];
+             string type = dex_str_of_type_id(dex, type_item->type_idx);
+-            printf("%s", type);
++            fprintf(stream, "%s", type);
+         }
+-        printf(")%s\n", str_return);
++        fprintf(stream, ")%s\n", str_return);
+     }
+ 
+-    printf("\t\t[%02x%36s]: "
++    fprintf(stream, "\t\t[%02x%36s]: "
+            "registers: %d, "
+            "ins: %d, "
+@@ -43,5 +43,5 @@ static void dexdump_method_defination(jd_meta_dex *dex,
+ }
+ 
+-static void dexdump_instruction_header(encoded_method *m,
++static void dexdump_instruction_header(FILE *stream, encoded_method *m,
+                                        u1 opcode,
+                                        int i)
+@@ -50,22 +50,22 @@ static void dexdump_instruction_header(encoded_method *m,
+     int len = dex_opcode_len(opcode);
+ 
+-    printf("\t\t[%02x: ", m->code_off + i*2 + 16);
++    fprintf(stream, "\t\t[%02x: ", m->code_off + i*2 + 16);
+     for (int j = 0; j < 5; ++j) {
+         if (j < len)
+-            printf("%04x", code->insns[i+j]);
++            fprintf(stream, "%04x", code->insns[i+j]);
+         else
+-            printf("    ");
++            fprintf(stream, "    ");
+         if (j < 4)
+-            printf(" ");
++            fprintf(stream, " ");
+     }
+-    printf(" %04d 0x%02x]: %s ", i, opcode, dex_opcode_name(opcode));
++    fprintf(stream, " %04d 0x%02x]: %s ", i, opcode, dex_opcode_name(opcode));
+ }
+ 
+-static void dexdump_write_method(jd_meta_dex *dex,
++static void dexdump_write_method(FILE *stream, jd_meta_dex *dex,
+                                  encoded_method *m,
+                                  dex_code_item *code,
+                                  int type)
+ {
+-    dexdump_method_defination(dex, m, code, type);
++    dexdump_method_defination(stream, dex, m, code, type);
+ 
+     for (int i = 0; i < code->insns_size; ++i) {
+@@ -75,5 +75,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+ 
+         int len = dex_opcode_len(opcode);
+-        dexdump_instruction_header(m, opcode, i);
++        dexdump_instruction_header(stream, m, opcode, i);
+         switch(opcode) {
+             case DEX_INS_NOP: { // nop
+@@ -87,5 +87,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                     }
+                     len = size * 2 + 4;
+-                    printf("packed-switch-payload: size=%d, first_key=%d\n",
++                    fprintf(stream, "packed-switch-payload: size=%d, first_key=%d\n",
+                            size, first_key);
+                 }
+@@ -103,5 +103,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                     }
+                     len = size * 4 + 2;
+-                    printf("sparse-switch-payload: size=%d\n", size);
++                    fprintf(stream, "sparse-switch-payload: size=%d\n", size);
+                 }
+                 else if (*item == 0x0300) {
+@@ -112,10 +112,10 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                         data[j] = code->insns[i+3+j];
+                     }
+-                    printf("fill-array-data-payload: size=%d", size);
++                    fprintf(stream, "fill-array-data-payload: size=%d", size);
+ 
+                     len = (size * element_size + 1) / 2 + 4;
+                 }
+                 else {
+-//                    printf("%s\n", header);
++//                    fprintf(stream, "%s\n", header);
+                 }
+                 break;
+@@ -125,5 +125,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 12;
+                 u1 v_b = (*item >> 8) & 0x0F;
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -132,5 +132,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 u2 v_b = code->insns[i+1];
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -139,5 +139,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 v_a = code->insns[i+1];
+                 u2 v_b = code->insns[i+2];
+-                printf("v%d v%d\n", v_a, v_b);
++                fprintf(stream, "v%d v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -146,5 +146,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8) & 0x0F;
+                 u1 v_b = *item >> 12;
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -153,5 +153,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 u2 v_b = code->insns[i + 1];
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -160,5 +160,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 v_a = code->insns[i + 1];
+                 u2 v_b = code->insns[i+2];
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -167,5 +167,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 12;
+                 u1 v_b = (*item >> 8) & 0x0F;
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -174,5 +174,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 u2 v_b = code->insns[i+1];
+-                printf("v%d v%d\n", v_a, v_b);
++                fprintf(stream, "v%d v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -181,5 +181,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 v_a = code->insns[i+1];
+                 u2 v_b = code->insns[i+2];
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -190,9 +190,9 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 // move-result <T> vAA
+                 u1 v_a = (*item >> 8);
+-                printf("v%d\n", v_a);
++                fprintf(stream, "v%d\n", v_a);
+                 break;
+             }
+             case DEX_INS_RETURN_VOID: { // return-void
+-                printf("return-void\n");
++                fprintf(stream, "return-void\n");
+                 break;
+             }
+@@ -203,9 +203,9 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 if (opcode == DEX_INS_RETURN) {
+-                    printf("return v%d\n", v_a);
++                    fprintf(stream, "return v%d\n", v_a);
+                 } else if (opcode == DEX_INS_RETURN_WIDE) {
+-                    printf("return-wide v%d\n", v_a);
++                    fprintf(stream, "return-wide v%d\n", v_a);
+                 } else {
+-                    printf("return-object v%d\n", v_a);
++                    fprintf(stream, "return-object v%d\n", v_a);
+                 }
+                 break;
+@@ -215,5 +215,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 s1 v_a = ((s4)*item >> 8) & 0x0F;
+                 s1 v_b = (s4)*item >> 12;
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -222,5 +222,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s2 v_b = code->insns[i+1];
+-                printf("v%d, %d\n", v_a, v_b);
++                fprintf(stream, "v%d, %d\n", v_a, v_b);
+                 break;
+             }
+@@ -229,5 +229,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s4 v_b = (s4) ((u4) code->insns[i + 2] << 16 | code->insns[i + 1]);
+-                printf("v%d, %d\n", v_a, v_b);
++                fprintf(stream, "v%d, %d\n", v_a, v_b);
+                 break;
+             }
+@@ -236,5 +236,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s4 v_b = (s4) ((u4) code->insns[i + 1] << 16);
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -243,5 +243,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s2 v_b = code->insns[i+1];
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -250,5 +250,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s8 v_b = (s8) (s4) ((u4) code->insns[i + 2] << 16 | code->insns[i + 1]);
+-                printf("v%d, %ld\n", v_a, v_b);
++                fprintf(stream, "v%d, %ld\n", v_a, v_b);
+                 break;
+             }
+@@ -260,5 +260,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                              | (u8) code->insns[i + 3] << 32
+                              | (u8) code->insns[i + 4] << 48);
+-                printf("v%d, %ld\n", v_a, v_b);
++                fprintf(stream, "v%d, %ld\n", v_a, v_b);
+                 break;
+             }
+@@ -268,5 +268,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 s2 b1 = code->insns[i+1];
+                 s8 v_b = (s8)b1 << 48;
+-                printf("v%d, %ld\n", v_a, v_b);
++                fprintf(stream, "v%d, %ld\n", v_a, v_b);
+                 break;
+             }
+@@ -276,5 +276,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 string_index = code->insns[i+1];
+                 string str = dex->strings[string_index].data;
+-                printf("v%d, \"%s\" // string@%02x\n",
++                fprintf(stream, "v%d, \"%s\" // string@%02x\n",
+                         v_a, str, string_index);
+                 break;
+@@ -287,5 +287,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u4 string_index = ((u4)index2 << 16) | index1;
+                 string str = dex->strings[string_index].data;
+-                printf("v%d, \"%s\" // string@%04x\n",
++                fprintf(stream, "v%d, \"%s\" // string@%04x\n",
+                         v_a, str, string_index);
+                 break;
+@@ -295,5 +295,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 u2 type_index = code->insns[i+1];
+-                printf("v%d, %d\n", v_a, type_index);
++                fprintf(stream, "v%d, %d\n", v_a, type_index);
+                 break;
+             }
+@@ -302,5 +302,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 // monitor-enter vAA
+                 u1 v_a = (*item >> 8);
+-                printf("v%d\n", v_a);
++                fprintf(stream, "v%d\n", v_a);
+                 break;
+             }
+@@ -310,5 +310,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 type_index = code->insns[i+1];
+                 string type_name = dex_str_of_type_id(dex, type_index);
+-                printf("v%d, %s // %d\n",
++                fprintf(stream, "v%d, %s // %d\n",
+                        v_a, type_name, type_index);
+                 break;
+@@ -321,5 +321,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 dex_type_id *type_id = &dex->type_ids[type_index];
+                 string type_name = dex->strings[type_id->descriptor_idx].data;
+-                printf("v%d, v%d %s // type@%04x\n",
++                fprintf(stream, "v%d, v%d %s // type@%04x\n",
+                        v_a, v_b, type_name, type_index);
+                 break;
+@@ -329,5 +329,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 12;
+                 u1 v_b = (*item >> 8) & 0x0F;
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -337,5 +337,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 type_index = code->insns[i+1];
+                 string tname = dex_str_of_type_id(dex, type_index);
+-                printf("v%d, %s // type@%04x\n",
++                fprintf(stream, "v%d, %s // type@%04x\n",
+                        v_a, tname, type_index);
+                 break;
+@@ -346,5 +346,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = (*item >> 8) & 0x0F;
+                 u2 type_index = code->insns[i+1];
+-                printf("v%d, v%d %d\n", v_a, v_b, type_index);
++                fprintf(stream, "v%d, v%d %d\n", v_a, v_b, type_index);
+                 break;
+             }
+@@ -361,29 +361,29 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 switch (v_a) {
+                     case 0: {
+-                        printf("type@%02x\n", type_index);
++                        fprintf(stream, "type@%02x\n", type_index);
+                         break;
+                     }
+                     case 1: {
+-                        printf("{v%d} type@%02x\n",
++                        fprintf(stream, "{v%d} type@%02x\n",
+                                 v_c, type_index);
+                         break;
+                     }
+                     case 2: {
+-                        printf("{v%d, v%d} type@%02x\n",
++                        fprintf(stream, "{v%d, v%d} type@%02x\n",
+                                v_c, v_d, type_index);
+                         break;
+                     }
+                     case 3: {
+-                        printf("{v%d, v%d, v%d} type@%02x\n",
++                        fprintf(stream, "{v%d, v%d, v%d} type@%02x\n",
+                                v_c, v_d, v_e, type_index);
+                         break;
+                     }
+                     case 4: {
+-                        printf(" {v%d, v%d, v%d, v%d} type@%02x\n",
++                        fprintf(stream, " {v%d, v%d, v%d, v%d} type@%02x\n",
+                                v_c, v_d, v_e, v_f, type_index);
+                         break;
+                     }
+                     case 5: {
+-                        printf(" {v%d, v%d, v%d, v%d, v%d} type@%02x\n",
++                        fprintf(stream, " {v%d, v%d, v%d, v%d, v%d} type@%02x\n",
+                                v_c, v_d, v_e, v_f, v_g, type_index);
+                         break;
+@@ -403,8 +403,8 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 count = counter + v_a - 1;
+ 
+-                printf("{\n");
++                fprintf(stream, "{\n");
+                 for (int j = counter; j < count; ++j)
+-                    printf("v%d, ", j);
+-                printf("} @%d\n", type_index);
++                    fprintf(stream, "v%d, ", j);
++                fprintf(stream, "} @%d\n", type_index);
+                 break;
+             }
+@@ -415,5 +415,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 array_data1 = code->insns[i+2];
+                 u4 array_data = (u4)array_data0 << 16 | array_data1;
+-                printf("v%d, %d\n", v_a, array_data);
++                fprintf(stream, "v%d, %d\n", v_a, array_data);
+                 break;
+             }
+@@ -421,5 +421,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 // throw vAA
+                 u1 v_a = (*item >> 8);
+-                printf("v%d\n", v_a);
++                fprintf(stream, "v%d\n", v_a);
+                 break;
+             }
+@@ -427,5 +427,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 // goto +AA
+                 s1 v_a = *item >> 8;
+-                printf("%d\n", v_a);
++                fprintf(stream, "%d\n", v_a);
+                 break;
+             }
+@@ -433,5 +433,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 // goto/16 +AAAA
+                 s2 v_a = code->insns[i+1];
+-                printf("%d\n", v_a);
++                fprintf(stream, "%d\n", v_a);
+                 break;
+             }
+@@ -441,5 +441,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 s2 jump_index2 = code->insns[i+2];
+                 s4 v_a = (s4)jump_index1 << 16 | jump_index2;
+-                printf("%d\n", v_a);
++                fprintf(stream, "%d\n", v_a);
+                 break;
+             }
+@@ -451,5 +451,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 s2 high = code->insns[i+2];
+                 s4 v_b = (s4)high << 16 | low;
+-                printf("v%d %d\n", v_a, v_b);
++                fprintf(stream, "v%d %d\n", v_a, v_b);
+                 break;
+             }
+@@ -464,5 +464,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = second >> 8;
+                 u1 v_c = second & 0x0F;
+-                printf("v%d v%d v%d\n", v_a, v_b, v_c);
++                fprintf(stream, "v%d v%d v%d\n", v_a, v_b, v_c);
+                 break;
+             }
+@@ -477,5 +477,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = (*item >> 8) & 0x0F;
+                 s2 v_c = code->insns[i+1];
+-                printf("v%d v%d => %d\n", v_a, v_b, v_c + i);
++                fprintf(stream, "v%d v%d => %d\n", v_a, v_b, v_c + i);
+                 break;
+             }
+@@ -488,5 +488,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = (*item >> 8);
+                 s2 v_b = code->insns[i+1];
+-                printf("v%d => %d\n", v_a, v_b + i);
++                fprintf(stream, "v%d => %d\n", v_a, v_b + i);
+                 break;
+             }
+@@ -517,5 +517,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = second >> 8;
+                 u1 v_c = second & 0x0F;
+-                printf("v%d v%d %d\n", v_a, v_b, v_c);
++                fprintf(stream, "v%d v%d %d\n", v_a, v_b, v_c);
+                 break;
+             }
+@@ -545,5 +545,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 string class_name = dex_str_of_type_id(dex, class_idx);
+                 string type_name = dex_str_of_type_id(dex, type_idx);
+-                printf("v%d, v%d, %s.%s %s // field@%04x\n",
++                fprintf(stream, "v%d, v%d, %s.%s %s // field@%04x\n",
+ 
+                         v_a, 
+@@ -579,5 +579,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 string class_name = dex_str_of_type_id(dex, class_idx);
+                 string type_name = dex_str_of_type_id(dex, type_idx);
+-                printf("v%d, %s.%s %s\n",
++                fprintf(stream, "v%d, %s.%s %s\n",
+                        v_a, class_name, field_name, type_name);
+                 break;
+@@ -610,34 +610,34 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 switch (v_a) {
+                     case 0: {
+-                        printf("{}, ");
++                        fprintf(stream, "{}, ");
+                         break;
+                     }
+                     case 1: {
+-                        printf("{v%d}, ",
++                        fprintf(stream, "{v%d}, ",
+                                v_c);
+                         break;
+                     }
+                     case 2: {
+-                        printf("{v%d, v%d}, ",
++                        fprintf(stream, "{v%d, v%d}, ",
+                                v_c, v_d);
+                         break;
+                     }
+                     case 3: {
+-                        printf("{v%d, v%d, v%d}, ",
++                        fprintf(stream, "{v%d, v%d, v%d}, ",
+                                v_c, v_d, v_e);
+                         break;
+                     }
+                     case 4: {
+-                        printf("{v%d, v%d, v%d, v%d}, ",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d}, ",
+                                v_c, v_d, v_e, v_f);
+                         break;
+                     }
+                     case 5: {
+-                        printf("{v%d, v%d, v%d, v%d, v%d}, ",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d, v%d}, ",
+                                v_c, v_d, v_e, v_f, v_g);
+                         break;
+                     }
+                     default: {
+-                        printf("[instruction] error at invoke-kind\n");
++                        fprintf(stream, "[instruction] error at invoke-kind\n");
+                         break;
+                     }
+@@ -645,13 +645,13 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 }
+ 
+-                printf("%s.%s(", cname, name);
++                fprintf(stream, "%s.%s(", cname, name);
+                 if (type_list != NULL) {
+                     for (int j = 0; j < type_list->size; ++j) {
+                         dex_type_item *item = &type_list->list[j];
+                         string desc = dex_str_of_type_id(dex, item->type_idx);
+-                        printf("%s", desc);
++                        fprintf(stream, "%s", desc);
+                     }
+                 }
+-                printf(")%s // method@%02x\n", return_str, method_index);
++                fprintf(stream, ")%s // method@%02x\n", return_str, method_index);
+ 
+                 break;
+@@ -681,21 +681,21 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 start_index = code->insns[i+2];
+                 u2 count = start_index + v_a - 1;
+-                printf("{");
++                fprintf(stream, "{");
+                 for (int j = start_index; j <= count; ++j) {
+-                    printf("v%d", j);
++                    fprintf(stream, "v%d", j);
+                     if (j < count)
+-                        printf(", ");
++                        fprintf(stream, ", ");
+ 
+                 }
+-                printf("},");
+-                printf("%s.%s(", cname, name);
++                fprintf(stream, "},");
++                fprintf(stream, "%s.%s(", cname, name);
+                 if (type_list != NULL) {
+                     for (int j = 0; j < type_list->size; ++j) {
+                         string desc = dex_str_of_type_id(dex,
+                                                          type_list->list[j].type_idx);
+-                        printf("%s", desc);
++                        fprintf(stream, "%s", desc);
+                     }
+                 }
+-                printf(")%s // method@%02x\n", return_str, method_index);
++                fprintf(stream, ")%s // method@%02x\n", return_str, method_index);
+                 break;
+             }
+@@ -728,5 +728,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 12;
+                 u1 v_b = (*item >> 8) & 0x0F;
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -768,5 +768,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = second & 0xFF;
+                 u1 v_c = second >> 8;
+-                printf("v%d, v%d, v%d\n", v_a, v_b, v_c);
++                fprintf(stream, "v%d, v%d, v%d\n", v_a, v_b, v_c);
+                 break;
+             }
+@@ -806,5 +806,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 12;
+                 u1 v_b = (*item >> 8) & 0x0F;
+-                printf("v%d, v%d\n", v_a, v_b);
++                fprintf(stream, "v%d, v%d\n", v_a, v_b);
+                 break;
+             }
+@@ -820,5 +820,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_b = (*item >> 8) & 0x0F;
+                 s2 v_c = code->insns[i+1];
+-                printf("v%d, v%d, %d\n", v_a, v_b, v_c);
++                fprintf(stream, "v%d, v%d, %d\n", v_a, v_b, v_c);
+                 break;
+             }
+@@ -838,5 +838,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 s1 v_c = second >> 8;
+                 s1 v_b = second & 0x0F;
+-                printf("v%d v%d %d\n", v_a, v_b, v_c);
++                fprintf(stream, "v%d v%d %d\n", v_a, v_b, v_c);
+                 break;
+             }
+@@ -856,30 +856,30 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 switch (v_a) {
+                     case 1: {
+-                        printf("{v%d} %d, %d\n",
++                        fprintf(stream, "{v%d} %d, %d\n",
+                                v_c, v_bbbb, v_hhhh);
+                         break;
+                     }
+                     case 2: {
+-                        printf("{v%d, v%d} %d, %d\n",
++                        fprintf(stream, "{v%d, v%d} %d, %d\n",
+                                v_c, v_d, v_bbbb, v_hhhh);
+                         break;
+                     }
+                     case 3: {
+-                        printf("{v%d, v%d, v%d} %d, %d\n",
++                        fprintf(stream, "{v%d, v%d, v%d} %d, %d\n",
+                                v_c, v_d, v_e, v_bbbb, v_hhhh);
+                         break;
+                     }
+                     case 4: {
+-                        printf("{v%d, v%d, v%d, v%d} %d, %d\n",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d} %d, %d\n",
+                                v_c, v_d, v_e, v_f, v_bbbb, v_hhhh);
+                         break;
+                     }
+                     case 5: {
+-                        printf("{v%d, v%d, v%d, v%d, v%d} %d, %d\n",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d, v%d} %d, %d\n",
+                                v_c, v_d, v_e, v_f, v_g, v_bbbb, v_hhhh);
+                         break;
+                     }
+                     default: {
+-                        printf("error at invoke-kind\n");
++                        fprintf(stream, "error at invoke-kind\n");
+                         break;
+                     }
+@@ -893,9 +893,9 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 v_cccc = code->insns[i+2];
+                 u2 count = v_cccc + v_a - 1;
+-                printf("{");
++                fprintf(stream, "{");
+                 for (int j = v_cccc; j <= count; ++j) {
+-                    printf("v%d, ", j);
++                    fprintf(stream, "v%d, ", j);
+                 }
+-                printf("} %d, %d\n", v_bbbb, v_hhhh);
++                fprintf(stream, "} %d, %d\n", v_bbbb, v_hhhh);
+                 break;
+             }
+@@ -913,30 +913,30 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 switch (v_a) {
+                     case 0: {
+-                        printf("call_site@%02x\n",
++                        fprintf(stream, "call_site@%02x\n",
+                                method_index);
+                         break;
+                     }
+                     case 1: {
+-                        printf("{v%d} call_site@%02x\n",
++                        fprintf(stream, "{v%d} call_site@%02x\n",
+                                v_c, method_index);
+                         break;
+                     }
+                     case 2: {
+-                        printf("{v%d, v%d}, call_site@%02x\n",
++                        fprintf(stream, "{v%d, v%d}, call_site@%02x\n",
+                                v_c, v_d, method_index);
+                         break;
+                     }
+                     case 3: {
+-                        printf("{v%d, v%d, v%d}, call_site@%02x\n",
++                        fprintf(stream, "{v%d, v%d, v%d}, call_site@%02x\n",
+                                v_c, v_d, v_e, method_index);
+                         break;
+                     }
+                     case 4: {
+-                        printf("{v%d, v%d, v%d, v%d}, call_site@%02x\n",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d}, call_site@%02x\n",
+                                v_c, v_d, v_e, v_f, method_index);
+                         break;
+                     }
+                     case 5: {
+-                        printf("{v%d, v%d, v%d, v%d, v%d}, call_site@%02x\n",
++                        fprintf(stream, "{v%d, v%d, v%d, v%d, v%d}, call_site@%02x\n",
+                                v_c, v_d, v_e, v_f, v_g, method_index);
+                         break;
+@@ -956,9 +956,9 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u2 v_cccc = code->insns[i+2];
+                 u2 count = v_cccc + v_a - 1;
+-                printf("{");
++                fprintf(stream, "{");
+                 for (int j = v_cccc; j <= count; ++j) {
+-                    printf("v%d, ", j);
++                    fprintf(stream, "v%d, ", j);
+                 }
+-                printf("}, call_site@%d\n", v_bbbb);
++                fprintf(stream, "}, call_site@%d\n", v_bbbb);
+                 break;
+             }
+@@ -968,5 +968,5 @@ static void dexdump_write_method(jd_meta_dex *dex,
+                 u1 v_a = *item >> 8;
+                 u2 v_bbbb = code->insns[i+1];
+-                printf("v%d, %d\n", v_a, v_bbbb);
++                fprintf(stream, "v%d, %d\n", v_a, v_bbbb);
+                 break;
+             }
+@@ -974,9 +974,9 @@ static void dexdump_write_method(jd_meta_dex *dex,
+         i += (len - 1);
+     }
+-    printf("\n");
++    fprintf(stream, "\n");
+ }
+ 
+ 
+-static void dexdump_write_class_fields(jd_meta_dex *dex,
++static void dexdump_write_class_fields(FILE *stream, jd_meta_dex *dex,
+                                        dex_class_def *cf)
+ {
+@@ -985,5 +985,5 @@ static void dexdump_write_class_fields(jd_meta_dex *dex,
+         return;
+     }
+-    printf("\tstatic-fields   : \n");
++    fprintf(stream, "\tstatic-fields   : \n");
+     encoded_field *efield;
+     if (item->static_fields_size > 0) {
+@@ -992,10 +992,10 @@ static void dexdump_write_class_fields(jd_meta_dex *dex,
+             string field_name = dex_field_name(dex, efield);
+             string desc = dex_field_desc(dex, efield);
+-            printf("\t\t#%2d: name: %s, type: %s, flags: 0x%04x\n",
++            fprintf(stream, "\t\t#%2d: name: %s, type: %s, flags: 0x%04x\n",
+                    i, field_name, desc, efield->access_flags);
+ 
+         }
+     }
+-    printf("\tinstance-fields : \n");
++    fprintf(stream, "\tinstance-fields : \n");
+     if (item->instance_fields_size > 0) {
+         for (int i = 0; i < item->instance_fields_size; ++i) {
+@@ -1003,14 +1003,14 @@ static void dexdump_write_class_fields(jd_meta_dex *dex,
+             string field_name = dex_field_name(dex, efield);
+             string desc = dex_field_desc(dex, efield);
+-            printf("\t\t#%2d: name: %s, type: %s, flags: 0x%04x\n",
++            fprintf(stream, "\t\t#%2d: name: %s, type: %s, flags: 0x%04x\n",
+                    i, field_name, desc, efield->access_flags);
+ 
+         }
+     }
+-    printf("\n");
++    fprintf(stream, "\n");
+ }
+ 
+ 
+-static void dexdump_write_class_def(jd_meta_dex *dex,
++static void dexdump_write_class_def(FILE *stream, jd_meta_dex *dex,
+                                     dex_class_def *cf,
+                                     int index)
+@@ -1018,23 +1018,23 @@ static void dexdump_write_class_def(jd_meta_dex *dex,
+     string class_name = dex_str_of_type_id(dex, cf->class_idx);
+     string super_name = dex_str_of_superclass(dex, cf);
+-    printf("class: #%d\n", cf->class_idx);
+-    printf("\tdescriptor      : %s\n", class_name);
+-    printf("\tflag            : 0x%04x\n", cf->access_flags);
+-    printf("\tsuper           : %s\n", super_name != NULL ? super_name : "Ljava/lang/Object;");
+-    printf("\tinterface       : ");
++    fprintf(stream, "class: #%d\n", cf->class_idx);
++    fprintf(stream, "\tdescriptor      : %s\n", class_name);
++    fprintf(stream, "\tflag            : 0x%04x\n", cf->access_flags);
++    fprintf(stream, "\tsuper           : %s\n", super_name != NULL ? super_name : "Ljava/lang/Object;");
++    fprintf(stream, "\tinterface       : ");
+     if (cf->interfaces != NULL) {
+         for (int i = 0; i < cf->interfaces->size; ++i) {
+             dex_type_item *item = &cf->interfaces->list[i];
+             string name = dex_str_of_type_id(dex, item->type_idx);
+-            printf("%s ",name);
++            fprintf(stream, "%s ",name);
+         }
+     }
+-    printf("\n");
++    fprintf(stream, "\n");
+ 
+-    dexdump_write_class_fields(dex, cf);
++    dexdump_write_class_fields(stream, dex, cf);
+ }
+ 
+ 
+-void dexdump(jd_meta_dex *dex)
++void dexdump_to_stream(jd_meta_dex *dex, FILE *stream)
+ {
+     dex_header *header = dex->header;
+@@ -1042,5 +1042,5 @@ void dexdump(jd_meta_dex *dex)
+         dex_class_def *cf = &dex->class_defs[i];
+         dex_class_data_item *class_data = cf->class_data;
+-        dexdump_write_class_def(dex, cf, i);
++        dexdump_write_class_def(stream, dex, cf, i);
+         if (class_data == NULL)
+             continue;
+@@ -1051,5 +1051,5 @@ void dexdump(jd_meta_dex *dex)
+             if (code == NULL)
+                 continue;
+-            dexdump_write_method(dex, m, code, 0);
++            dexdump_write_method(stream, dex, m, code, 0);
+         }
+ 
+@@ -1060,6 +1060,11 @@ void dexdump(jd_meta_dex *dex)
+                 continue;
+ 
+-            dexdump_write_method(dex, m, code, 1);
++            dexdump_write_method(stream, dex, m, code, 1);
+         }
+     }
+ }
++
++void dexdump(jd_meta_dex *dex)
++{
++    dexdump_to_stream(dex, stdout);
++}
+--- a/src/dalvik/dex_dump.h
++++ b/src/dalvik/dex_dump.h
+@@ -1,7 +1,10 @@
+ #ifndef GARLIC_DEX_DUMP_H
+ #define GARLIC_DEX_DUMP_H
++#include <stdio.h>
++
+ #include "dex_structure.h"
+ 
+ void dexdump(jd_meta_dex *dex);
++void dexdump_to_stream(jd_meta_dex *dex, FILE *stream);
+ 
+ #endif //GARLIC_DEX_DUMP_H
+--- a/src/dalvik/dex_lambda.c
++++ b/src/dalvik/dex_lambda.c
+@@ -400,13 +400,5 @@ void dex_lambda_collect_bodies(jd_dex *dex)
+         return;
+ 
+-    thread_local_data *tls = get_thread_local_data();
+-    mem_pool *saved = NULL;
+-    if (tls != NULL) {
+-        saved = tls->pool;
+-        tls->pool = mem_create_pool();
+-    }
+-    else {
+-        saved = mem_scratch_enter();
+-    }
++    mem_pool *saved = mem_scratch_enter();
+ 
+     bool stat = getenv("GARLIC_LAMBDA_STAT") != NULL;
+@@ -485,11 +477,5 @@ void dex_lambda_collect_bodies(jd_dex *dex)
+     }
+ 
+-    if (tls != NULL) {
+-        mem_pool_free(tls->pool);
+-        tls->pool = saved;
+-    }
+-    else {
+-        mem_scratch_leave(saved);
+-    }
++    mem_scratch_leave(saved);
+ }
+ 
+--- a/src/dalvik/dex_pre_optimizer.c
++++ b/src/dalvik/dex_pre_optimizer.c
+@@ -7,21 +7,20 @@
+ #include "jvm/jvm_ins.h"
+ 
+-#include <pthread.h>
+-
+-static int share_suffix_copies;
+-static pthread_mutex_t share_suffix_lock = PTHREAD_MUTEX_INITIALIZER;
++#include "common/jd_context.h"
+ 
+ void share_suffix_count_one(void)
+ {
+-    pthread_mutex_lock(&share_suffix_lock);
+-    share_suffix_copies++;
+-    pthread_mutex_unlock(&share_suffix_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->shared_suffix_copies++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+ int share_suffix_copy_count(void)
+ {
+-    pthread_mutex_lock(&share_suffix_lock);
+-    int count = share_suffix_copies;
+-    pthread_mutex_unlock(&share_suffix_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    int count = context->shared_suffix_copies;
++    pthread_mutex_unlock(&context->lock);
+     return count;
+ }
+--- a/src/dalvik/dex_structure.h
++++ b/src/dalvik/dex_structure.h
+@@ -27,4 +27,5 @@ struct jd_dex {
+ 
+     int done;
++    int progress_len;
+ };
+ 
+@@ -94,4 +95,5 @@ typedef struct jd_apk {
+     int                 added;
+     int                 done;
++    int                 progress_len;
+     list_object         *dex_pools;
+ } jd_apk;
+--- a/src/decompiler/dominator_verify.c
++++ b/src/decompiler/dominator_verify.c
+@@ -12,8 +12,5 @@
+ static int verify_enabled(void)
+ {
+-    static int enabled = -1;
+-    if (enabled < 0)
+-        enabled = getenv("GARLIC_VERIFY_DOM") != NULL;
+-    return enabled;
++    return getenv("GARLIC_VERIFY_DOM") != NULL;
+ }
+ 
+--- a/src/decompiler/exception.c
++++ b/src/decompiler/exception.c
+@@ -1,2 +1,3 @@
++#include "common/jd_context.h"
+ #include <assert.h>
+ #include <time.h>
+@@ -1291,22 +1292,19 @@ enum {
+     EXPAND_IN_HANDLER,
+     EXPAND_NO_MONITOR_INS,
+-    EXPAND_WHY_N,
+ };
+ 
+-static pthread_mutex_t expand_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+-static int expand_stat[EXPAND_WHY_N];
+-
+ static void expand_stat_add(int slot)
+ {
+     if (getenv("GARLIC_SYNC_STAT") == NULL)
+         return;
+-    pthread_mutex_lock(&expand_stat_lock);
+-    expand_stat[slot]++;
+-    pthread_mutex_unlock(&expand_stat_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->expand_stat[slot]++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+ void expand_stat_report(void)
+ {
+-    static const char *why[EXPAND_WHY_N] = {
++    static const char *const why[JD_EXPAND_STAT_COUNT] = {
+         "range pulled back to the monitor-enter",
+         "no block for the try start",
+@@ -1317,6 +1315,9 @@ void expand_stat_report(void)
+     if (getenv("GARLIC_SYNC_STAT") == NULL)
+         return;
+-    for (int i = 0; i < EXPAND_WHY_N; ++i)
+-        fprintf(stderr, "[garlic] sync expand: %-42s %d\n", why[i], expand_stat[i]);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    for (int i = 0; i < JD_EXPAND_STAT_COUNT; ++i)
++        fprintf(stderr, "[garlic] sync expand: %-42s %d\n", why[i], context->expand_stat[i]);
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+@@ -1450,28 +1451,42 @@ static double exc_now_ms(void)
+     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+ }
+-static pthread_mutex_t exc_time_lock = PTHREAD_MUTEX_INITIALIZER;
+-static double exc_time_ms[24];
+-static const char *exc_time_name[24];
+-static int exc_time_n;
+ static void exc_time_add(const char *name, double ms)
+ {
+-    pthread_mutex_lock(&exc_time_lock);
+-    for (int i = 0; i < exc_time_n; ++i) {
+-        if (exc_time_name[i] == name) { exc_time_ms[i] += ms; pthread_mutex_unlock(&exc_time_lock); return; }
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    int i;
++    for (i = 0; i < context->exception_timing_count; ++i) {
++        if (context->exception_timings[i].name == name)
++            break;
+     }
+-    if (exc_time_n < 24) { exc_time_name[exc_time_n] = name; exc_time_ms[exc_time_n] = ms; exc_time_n++; }
+-    pthread_mutex_unlock(&exc_time_lock);
++    if (i < JD_EXCEPTION_TIMING_COUNT) {
++        if (i == context->exception_timing_count) {
++            context->exception_timings[i].name = name;
++            context->exception_timing_count++;
++        }
++        context->exception_timings[i].ms += ms;
++    }
++    pthread_mutex_unlock(&context->lock);
+ }
++
+ void exc_time_report(void)
+ {
+     if (getenv("GARLIC_EXC_TIME") == NULL)
+         return;
+-    for (int i = 0; i < exc_time_n; ++i)
+-        fprintf(stderr, "[garlic] exc pass %-52s %10.1f ms\n", exc_time_name[i], exc_time_ms[i]);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    for (int i = 0; i < context->exception_timing_count; ++i) {
++        fprintf(stderr, "[garlic] exc pass %-52s %10.1f ms\n",
++                context->exception_timings[i].name, context->exception_timings[i].ms);
++    }
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+ #define EXC_WATCH_MAX 512
+-static int exc_watch_old[EXC_WATCH_MAX];
+-static int exc_watch_n;
++
++typedef struct {
++    int previous[EXC_WATCH_MAX];
++    int count;
++} exception_watch;
+ 
+ static bool exc_watch_on(jd_method *m)
+@@ -1481,36 +1496,30 @@ static bool exc_watch_on(jd_method *m)
+ }
+ 
+-static void exc_watch_before(jd_method *m)
++static void exc_watch_before(jd_method *m, exception_watch *watch)
+ {
+-    if (!exc_watch_on(m))
+-        return;
+-
+-    exc_watch_n = 0;
++    watch->count = 0;
+     for (int i = 0; i < m->closed_exceptions->size && i < EXC_WATCH_MAX; ++i) {
+         jd_exc *e = lget_obj(m->closed_exceptions, i);
+-        exc_watch_old[i] = e->handler_end_idx;
+-        exc_watch_n = i + 1;
++        watch->previous[i] = e->handler_end_idx;
++        watch->count = i + 1;
+     }
+ }
+ 
+-static void exc_watch_after(jd_method *m, const char *pass)
++static void exc_watch_after(jd_method *m, const exception_watch *watch, const char *pass)
+ {
+-    if (!exc_watch_on(m))
+-        return;
+-
+     int n = (int) m->closed_exceptions->size;
+-    if (n != exc_watch_n) {
++    if (n != watch->count) {
+         fprintf(stderr, "[garlic] exc watch: %s after %s: entries %d -> %d\n",
+-                m->name, pass, exc_watch_n, n);
++                m->name, pass, watch->count, n);
+         return;
+     }
+     for (int i = 0; i < n; ++i) {
+         jd_exc *e = lget_obj(m->closed_exceptions, i);
+-        if (e->handler_end_idx == exc_watch_old[i])
++        if (e->handler_end_idx == watch->previous[i])
+             continue;
+         fprintf(stderr, "[garlic] exc watch: %s after %s: entry %d "
+                         "hstart %d handler_end %d -> %d\n",
+                 m->name, pass, i, e->handler_start_idx,
+-                exc_watch_old[i], e->handler_end_idx);
++                watch->previous[i], e->handler_end_idx);
+     }
+ }
+@@ -1600,8 +1609,8 @@ static void expand_try_to_branch(jd_method *m)
+ 
+ #define EXC_PASS(name, call) do { \
+-        exc_watch_before(m); \
++        if (watch_on) exc_watch_before(m, &watch); \
+         if (exc_on) { double t0 = exc_now_ms(); call; exc_time_add(name, exc_now_ms() - t0); } \
+         else call; \
+-        exc_watch_after(m, name); } while (0)
++        if (watch_on) exc_watch_after(m, &watch, name); } while (0)
+ 
+ static bool ins_operands_identical(jd_method *m, jd_ins *a, jd_ins *b)
+@@ -1707,7 +1716,7 @@ void cleanup_full_exception_table(jd_method *m)
+         return;
+ 
+-    static int exc_on = -1;
+-    if (exc_on < 0)
+-        exc_on = getenv("GARLIC_EXC_TIME") != NULL;
++    bool exc_on = getenv("GARLIC_EXC_TIME") != NULL;
++    bool watch_on = exc_watch_on(m);
++    exception_watch watch;
+     DEBUG_EXCEPTION_PRINT("\n1 ----------->\n");
+     print_full_exception_table(m);
+--- a/src/decompiler/expression_branches.c
++++ b/src/decompiler/expression_branches.c
+@@ -1,3 +1,3 @@
+-#include <pthread.h>
++#include "common/jd_context.h"
+ 
+ #include "jvm/jvm_ins.h"
+@@ -14,38 +14,36 @@
+ #include "expression_writter.h"
+ 
+-static int empty_if_promoted = 0;
+-static int nested_if_merged = 0;
+-static pthread_mutex_t if_branch_lock = PTHREAD_MUTEX_INITIALIZER;
+-
+ static void empty_if_promoted_one(void)
+ {
+-    pthread_mutex_lock(&if_branch_lock);
+-    empty_if_promoted++;
+-    pthread_mutex_unlock(&if_branch_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->empty_if_promoted++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+ static void nested_if_merged_one(void)
+ {
+-    pthread_mutex_lock(&if_branch_lock);
+-    nested_if_merged++;
+-    pthread_mutex_unlock(&if_branch_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->nested_if_merged++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+-static int branch_target_shared = 0;
+-
+ static void branch_target_shared_one(void)
+ {
+-    pthread_mutex_lock(&if_branch_lock);
+-    branch_target_shared++;
+-    pthread_mutex_unlock(&if_branch_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->branch_target_shared++;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+ void empty_if_branch_stat(int *promoted, int *merged, int *shared_target)
+ {
+-    pthread_mutex_lock(&if_branch_lock);
+-    *promoted = empty_if_promoted;
+-    *merged = nested_if_merged;
+-    *shared_target = branch_target_shared;
+-    pthread_mutex_unlock(&if_branch_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    *promoted = context->empty_if_promoted;
++    *merged = context->nested_if_merged;
++    *shared_target = context->branch_target_shared;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+@@ -563,9 +561,9 @@ static bool merge_nested_if(jd_method *m, jd_node *if_node)
+ }
+ 
+-static int empty_if_left[8];
+-static const char *empty_if_left_name[8];
+-
+ static void count_empty_ifs(jd_method *m)
+ {
++    if (getenv("GARLIC_EMPTY_IF_STAT") == NULL)
++        return;
++    jd_context *context = jd_context_current();
+     for (int i = 0; i < m->nodes->size; ++i) {
+         jd_node *node = lget_obj(m->nodes, i);
+@@ -601,12 +599,14 @@ static void count_empty_ifs(jd_method *m)
+                 key = "other";
+         }
+-        for (int j = 0; j < 8; ++j) {
+-            if (empty_if_left_name[j] == NULL)
+-                empty_if_left_name[j] = key;
+-            if (empty_if_left_name[j] == key || strcmp(empty_if_left_name[j], key) == 0) {
+-                empty_if_left[j]++;
++        pthread_mutex_lock(&context->lock);
++        for (int j = 0; j < JD_EMPTY_IF_STAT_COUNT; ++j) {
++            if (context->empty_if_left_name[j] == NULL)
++                context->empty_if_left_name[j] = key;
++            if (context->empty_if_left_name[j] == key || strcmp(context->empty_if_left_name[j], key) == 0) {
++                context->empty_if_left[j]++;
+                 break;
+             }
+         }
++        pthread_mutex_unlock(&context->lock);
+     }
+ }
+@@ -616,7 +616,10 @@ void empty_if_left_report(void)
+     if (getenv("GARLIC_EMPTY_IF_STAT") == NULL)
+         return;
+-    for (int i = 0; i < 8 && empty_if_left_name[i] != NULL; ++i)
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    for (int i = 0; i < JD_EMPTY_IF_STAT_COUNT && context->empty_if_left_name[i] != NULL; ++i)
+         fprintf(stderr, "[garlic] empty if left: %-28s %d\n",
+-                empty_if_left_name[i], empty_if_left[i]);
++                context->empty_if_left_name[i], context->empty_if_left[i]);
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+--- a/src/decompiler/expression_node.c
++++ b/src/decompiler/expression_node.c
+@@ -608,16 +608,7 @@ int node_level_ident(jd_node *node)
+ }
+ 
+-void print_node_tree(jd_method *m, jd_node *node)
++static void print_node_at_depth(jd_method *m, jd_node *node, int depth)
+ {
+-    if (node == NULL) {
+-        printf("============ m: %s, "
+-               "node_size: %zu ============\n\n",
+-               m->name, m->nodes->size);
+-        node = lget_obj(m->nodes, 0);
+-    }
+-    static int depth = 0;
+-    int level = depth > 40 ? 40 : depth;
+-    depth++;
+-    printf("%*s", level * 4, " ");
++    printf("%*s", depth * 4, " ");
+     jd_exp *start_exp = node->start_idx >= 0 &&
+                         node->start_idx < m->expressions->size ?
+@@ -635,13 +626,22 @@ void print_node_tree(jd_method *m, jd_node *node)
+            start_ins == NULL ? 0 : start_ins->offset,
+            end_ins == NULL ? 0 : end_ins->offset);
+-    if (node->children == NULL || depth > 40) {
+-        depth--;
++    if (node->children == NULL || depth >= 40)
+         return;
+-    }
+     for (int i = 0; i < node->children->size; ++i) {
+         jd_node *child = lget_obj(node->children, i);
+-        print_node_tree(m, child);
++        print_node_at_depth(m, child, depth + 1);
+     }
+-    depth--;
++}
++
++void print_node_tree(jd_method *m, jd_node *node)
++{
++    if (node == NULL) {
++        printf("============ m: %s, "
++               "node_size: %zu ============\n\n",
++               m->name, m->nodes->size);
++        node = lget_obj(m->nodes, 0);
++    }
++    if (node != NULL)
++        print_node_at_depth(m, node, 0);
+ }
+ 
+--- a/src/decompiler/expression_synchronized.c
++++ b/src/decompiler/expression_synchronized.c
+@@ -7,5 +7,5 @@
+ #include "decompiler/method.h"
+ 
+-#include <pthread.h>
++#include "common/jd_context.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -21,12 +21,9 @@ enum {
+     SYNC_LEFTOVER_RECOG,
+     SYNC_LEFTOVER_IN_SYNC,
+-    SYNC_STAT_N,
+ };
+ 
+ #define SYNC_NEAR 3
+ 
+-static pthread_mutex_t sync_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+-static int sync_stat[SYNC_STAT_N];
+-static const char *sync_stat_name[SYNC_STAT_N] = {
++static const char *const sync_stat_name[JD_SYNC_STAT_COUNT] = {
+     "exception nodes",
+     "converted to synchronized",
+@@ -54,7 +51,8 @@ static void sync_stat_add(int slot, int n)
+     if (!sync_stat_on())
+         return;
+-    pthread_mutex_lock(&sync_stat_lock);
+-    sync_stat[slot] += n;
+-    pthread_mutex_unlock(&sync_stat_lock);
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    context->sync_stat[slot] += n;
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+@@ -106,8 +104,11 @@ void sync_stat_report(void)
+     if (!sync_stat_on())
+         return;
+-    for (int i = 0; i < SYNC_STAT_N; ++i) {
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    for (int i = 0; i < JD_SYNC_STAT_COUNT; ++i) {
+         fprintf(stderr, "[garlic] sync: %-42s %d\n",
+-                sync_stat_name[i], sync_stat[i]);
++                sync_stat_name[i], context->sync_stat[i]);
+     }
++    pthread_mutex_unlock(&context->lock);
+ }
+ 
+--- a/src/decompiler/structure.h
++++ b/src/decompiler/structure.h
+@@ -1139,4 +1139,5 @@ struct jd_jar {
+     int             added;
+     int             done;
++    int             progress_len;
+     struct zip_t    *zip;
+ 
+--- a/src/garlic.c
++++ b/src/garlic.c
+@@ -1,2 +1,3 @@
++#include "common/jd_context.h"
+ #include "common/output_error.h"
+ #include "parser/class/metadata.h"
+@@ -317,5 +318,5 @@ extern const jd_mcp_tool MCP_TOOLS[];
+ extern const int         MCP_TOOL_COUNT;
+ 
+-int main(int argc, char **argv)
++static int garlic_main(int argc, char **argv)
+ {
+     /* -l <email> <key>: install license file for librosemarylib */
+@@ -419,2 +420,15 @@ int main(int argc, char **argv)
+     return 0;
+ }
++
++int main(int argc, char **argv)
++{
++    jd_context context;
++    if (!jd_context_init(&context))
++        return EXIT_FAILURE;
++    jd_context_scope scope;
++    jd_context_enter(&scope, &context);
++    int status = garlic_main(argc, argv);
++    jd_context_leave(&scope);
++    jd_context_fini(&context);
++    return status;
++}
+--- a/src/jar/jar.c
++++ b/src/jar/jar.c
+@@ -12,6 +12,4 @@
+ #include "common/jd_progress.h"
+ 
+-static int jar_progress_len = 0;
+-
+ void jar_status(jd_jar *jar)
+ {
+@@ -21,6 +19,6 @@ void jar_status(jd_jar *jar)
+     const int total = jar->added;
+     if (!jd_progress_has()) {
+-        for (int i = 0; i < jar_progress_len; i++) putchar('\b');
+-        jar_progress_len = printf("Progress : %d (%d)", done, total);
++        for (int i = 0; i < jar->progress_len; i++) putchar('\b');
++        jar->progress_len = printf("Progress : %d (%d)", done, total);
+         fflush(stdout);
+     }
+@@ -32,6 +30,6 @@ void jar_status(jd_jar *jar)
+ void jar_main_thread_status(jd_jar *jar)
+ {
+-    for (int i = 0; i < jar_progress_len; i++) putchar('\b');
+-    jar_progress_len = printf("Progress : %d", jar->done);
++    for (int i = 0; i < jar->progress_len; i++) putchar('\b');
++    jar->progress_len = printf("Progress : %d", jar->done);
+     fflush(stdout);
+ }
+@@ -223,4 +221,5 @@ static jd_jar* jar_obj_create(string path, string save_path, int thread_cnt)
+     mem_pool *pool = mem_create_pool();
+     jd_jar *jar = make_obj_in(jd_jar, pool);
++    memset(jar, 0, sizeof(*jar));
+     jar->path = path;
+     jar->save = save_path;
+@@ -256,6 +255,5 @@ static void jar_obj_release(jd_jar *jar)
+ void jar_entry_thread_task(jd_jar_entry *entry)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-    tls->pool = mem_create_pool();
++    mem_pool *outer = mem_scratch_enter();
+ 
+     jsource_file *jf = jar_entry_analyse(entry->jar, entry, NULL);
+@@ -264,5 +262,5 @@ void jar_entry_thread_task(jd_jar_entry *entry)
+         output_close(jf->source, jf->fname);
+     }
+-    mem_pool_free(tls->pool);
++    mem_scratch_leave(outer);
+ 
+     jar_status(entry->jar);
+--- a/src/libs/hashmap/hashmap.c
++++ b/src/libs/hashmap/hashmap.c
+@@ -1,2 +1,3 @@
++#include "common/jd_context.h"
+ /*
+  * 	this code is copy form https://github.com/git/git/blob/master/hashmap.c
+@@ -304,22 +305,25 @@ static int pool_entry_cmp(const struct pool_entry *e1,
+ const void *memintern(const void *data, size_t len)
+ {
+-	static struct hashmap map;
+-	struct pool_entry key, *e;
++    jd_context *context = jd_context_current();
++    pthread_mutex_lock(&context->lock);
++    if (context->interned == NULL) {
++        context->intern_pool = mem_create_pool();
++        context->interned = hashmap_init_in(context->intern_pool,
++                                            (hcmp_fn) pool_entry_cmp, 0);
++    }
+ 
+-	/* initialize string pool hashmap */
+-	if (!map.tablesize)
+-        hashmap_init_internal(&map, (hcmp_fn) pool_entry_cmp, 0);
+-
+-	/* lookup interned string in pool */
+-	hashmap_entry_init(&key, memhash(data, len));
+-	key.len = len;
+-	e = hashmap_get(&map, &key, data);
+-	if (!e) {
+-		/* not found: create it */
+-		FLEX_ALLOC_MEM(e, data, data, len);
+-		hashmap_entry_init(e, key.ent.hash);
+-		e->len = len;
+-		hashmap_add(&map, e);
+-	}
+-	return e->data;
++    struct pool_entry key;
++    hashmap_entry_init(&key, memhash(data, len));
++    key.len = len;
++    struct pool_entry *entry = hashmap_get(context->interned, &key, data);
++    if (entry == NULL) {
++        entry = mem_pool_alloc(context->intern_pool, sizeof(*entry) + len + 1);
++        memcpy(entry->data, data, len);
++        entry->data[len] = '\0';
++        hashmap_entry_init(entry, key.ent.hash);
++        entry->len = len;
++        hashmap_add(context->interned, entry);
++    }
++    pthread_mutex_unlock(&context->lock);
++    return entry->data;
+ }
+--- a/src/libs/memory/mem_pool.c
++++ b/src/libs/memory/mem_pool.c
+@@ -2,7 +2,5 @@
+ #include <stdlib.h>
+ #include "mem_pool.h"
+-#include "libs/threadpool/threadpool.h"
+-
+-mem_pool *global_pool;
++#include "common/jd_context.h"
+ 
+ static void* pool_malloc(size_t size)
+@@ -16,34 +14,20 @@ static void* pool_malloc(size_t size)
+ }
+ 
+-static int pool_zero_on = -1;
+-static void* pool_zero(void *p, size_t size)
++void mem_init_pool(void)
+ {
+-    if (pool_zero_on < 0)
+-        pool_zero_on = getenv("GARLIC_ZEROALL") != NULL;
+-    if (pool_zero_on && p != NULL)
+-        memset(p, 0, size);
+-    return p;
++    jd_context_scope *scope = jd_context_current_scope();
++    if (scope->pool == NULL)
++        scope->pool = mem_create_pool();
+ }
+ 
+-void mem_init_pool() {
+-    global_pool = mem_pool_init(16 * 1024);
+-}
+-
+-mem_pool* mem_create_pool()
++mem_pool* mem_create_pool(void)
+ {
+-    return mem_pool_init(16*1024);
++    return mem_pool_init(16 * 1024);
+ }
+ 
+-static int alloc_count = 0;
+-
+ void* x_alloc(size_t size)
+ {
+-    // TODO: use global mem_pool *pool
+-    thread_local_data *tls = get_thread_local_data();
+-
+-    if (tls && tls->pool) {
+-        return mem_pool_alloc(tls->pool, size);
+-    }
+-    return mem_pool_alloc(global_pool, size);
++    mem_init_pool();
++    return mem_pool_alloc(jd_context_current_scope()->pool, size);
+ }
+ 
+@@ -55,10 +39,6 @@ void* x_alloc_in(mem_pool *pool, size_t size)
+ void* x_realloc(void *ptr, size_t old_size, size_t new_size)
+ {
+-    thread_local_data *tls = get_thread_local_data();
+-
+-    if (tls && tls->pool) {
+-        return mem_pool_realloc(tls->pool, ptr, old_size, new_size);
+-    }
+-    return mem_pool_realloc(global_pool, ptr, old_size, new_size);
++    mem_init_pool();
++    return mem_pool_realloc(jd_context_current_scope()->pool, ptr, old_size, new_size);
+ }
+ 
+@@ -68,14 +48,16 @@ void* x_realloc_in(mem_pool *pool, void *ptr, size_t old_size, size_t new_size)
+ }
+ 
+-void mem_free_pool() {
+-    // memset(global_pool, 0, sizeof(mem_pool));
+-    mem_pool_free(global_pool);
+-    global_pool = NULL;
++void mem_free_pool(void)
++{
++    jd_context_scope *scope = jd_context_current_scope();
++    mem_pool_free(scope->pool);
++    scope->pool = NULL;
+ }
+ 
+-mem_pool* mem_scratch_enter()
++mem_pool* mem_scratch_enter(void)
+ {
+-    mem_pool *outer = global_pool;
+-    global_pool = mem_pool_init(16 * 1024);
++    jd_context_scope *scope = jd_context_current_scope();
++    mem_pool *outer = scope->pool;
++    scope->pool = mem_create_pool();
+     return outer;
+ }
+@@ -83,7 +65,6 @@ mem_pool* mem_scratch_enter()
+ void mem_scratch_leave(mem_pool *outer)
+ {
+-    if (global_pool != NULL)
+-        mem_pool_free(global_pool);
+-    global_pool = outer;
++    mem_free_pool();
++    jd_context_current_scope()->pool = outer;
+ }
+ 
+@@ -101,4 +82,5 @@ mem_pool* mem_pool_init(size_t capacity)
+     pool->cur_usable_small_block = (small_block*)(pool->small_block_start);
+     pool->total_size = total_size;
++    pool->zero_allocations = getenv("GARLIC_ZEROALL") != NULL;
+ 
+     small_block *sbp = (small_block*)(pool + 1);
+@@ -159,9 +141,6 @@ u1* mem_pool_new_small_block(mem_pool *pool, size_t size)
+ }
+ 
+-static int big_block_count = 0;
+-
+ u1* mem_pool_new_big_block(mem_pool *pool, size_t size)
+ {
+-    big_block_count++;
+     void *temp = pool_malloc(size);
+     memset(temp, 0, size);
+@@ -197,5 +176,5 @@ void* mem_pool_alloc(mem_pool *pool, size_t size){
+                 // skip the blocks we already know are full
+                 pool->cur_usable_small_block = temp;
+-                return pool_zero(res, size);
++                return pool->zero_allocations ? memset(res, 0, size) : res;
+             }
+             temp = temp->next_block;
+--- a/src/libs/memory/mem_pool.h
++++ b/src/libs/memory/mem_pool.h
+@@ -34,4 +34,5 @@ typedef struct big_block {
+ typedef struct mem_pool {
+     size_t          total_size;
++    bool            zero_allocations;
+     size_t          small_buffer_capacity;
+     small_block     *cur_usable_small_block;
+@@ -64,9 +65,7 @@ void* mem_pool_realloc(mem_pool *pool,
+ 
+ 
+-extern mem_pool *global_pool;
++void mem_init_pool(void);
+ 
+-void mem_init_pool();
+-
+-mem_pool* mem_create_pool();
++mem_pool* mem_create_pool(void);
+ 
+ void* x_alloc(size_t size);
+@@ -81,7 +80,7 @@ void* x_realloc_in(mem_pool *pool,
+                    size_t new_size);
+ 
+-void mem_free_pool();
++void mem_free_pool(void);
+ 
+-mem_pool* mem_scratch_enter();
++mem_pool* mem_scratch_enter(void);
+ 
+ void mem_scratch_leave(mem_pool *outer);
+--- a/src/libs/threadpool/threadpool.c
++++ b/src/libs/threadpool/threadpool.c
+@@ -12,24 +12,4 @@ static void *threadpool_thread(void *threadpool);
+ int threadpool_free(threadpool_t *pool);
+ 
+-void create_tls_key() {
+-    pthread_key_create(&tls_key, NULL);
+-}
+-
+-#if defined(_MSC_VER)
+-#define JD_THREAD_LOCAL __declspec(thread)
+-#else
+-#define JD_THREAD_LOCAL __thread
+-#endif
+-
+-static JD_THREAD_LOCAL thread_local_data *tls_cached;
+-
+-thread_local_data* get_thread_local_data() {
+-    if (tls_cached == NULL) {
+-        pthread_once(&tls_init_once, create_tls_key);
+-        tls_cached = pthread_getspecific(tls_key);
+-    }
+-    return tls_cached;
+-}
+-
+ threadpool_t* threadpool_create_in(mem_pool *mem_pool, int cnt, int flags)
+ {
+@@ -45,4 +25,5 @@ threadpool_t* threadpool_create_in(mem_pool *mem_pool, int cnt, int flags)
+     pool->thread_count = cnt;
+     pool->mem_pool = mem_pool;
++    pool->context = jd_context_current();
+     pool->queue_size = MAX_QUEUE;
+     pool->head = pool->tail = pool->count = 0;
+@@ -131,5 +112,5 @@ int threadpool_add(threadpool_t *pool,
+ 
+                 threadpool_task_t *new_queue =
+-                        x_realloc(pool->queue, old_mem, new_mem);
++                        x_realloc_in(pool->mem_pool, pool->queue, old_mem, new_mem);
+ 
+                 if (!new_queue) {
+@@ -229,19 +210,4 @@ int threadpool_free(threadpool_t *pool)
+ }
+ 
+-void thread_local_data_init(threadpool_t *pool, pthread_t tid) {
+-    (void) pool; (void) tid;
+-    pthread_once(&tls_init_once, create_tls_key);
+-
+-    mem_pool *storage = mem_create_pool();
+-    thread_local_data *tls = x_alloc_in(storage, sizeof(thread_local_data));
+-    if (!tls) {
+-        perror("Failed to allocate thread local storage");
+-        exit(EXIT_FAILURE);
+-    }
+-    tls->pool = mem_create_pool();
+-    pthread_setspecific(tls_key, tls);
+-    tls_cached = tls;
+-}
+-
+ static void *threadpool_thread(void *threadpool)
+ {
+@@ -249,5 +215,6 @@ static void *threadpool_thread(void *threadpool)
+     threadpool_task_t task;
+ 
+-    thread_local_data_init(threadpool, pthread_self());
++    jd_context_scope scope;
++    jd_context_enter(&scope, pool->context);
+ 
+     pthread_mutex_lock(pool->lock);
+@@ -281,5 +248,5 @@ static void *threadpool_thread(void *threadpool)
+     pool->started--;
+     pthread_mutex_unlock(pool->lock);
+-    pthread_exit(NULL);
+-    return(NULL);
++    jd_context_leave(&scope);
++    return NULL;
+ }
+--- a/src/libs/threadpool/threadpool.h
++++ b/src/libs/threadpool/threadpool.h
+@@ -2,5 +2,5 @@
+ #define GARLIC_THREAD_POOL_H
+ 
+-#include "mem_pool.h"
++#include "common/jd_context.h"
+ 
+ #define MAX_THREADS 64
+@@ -43,4 +43,5 @@ struct threadpool_t {
+     int started;
+     mem_pool *mem_pool;
++    jd_context *context;
+ };
+ 
+@@ -57,12 +58,4 @@ typedef enum {
+ } threadpool_destroy_flags_t;
+ 
+-typedef struct {
+-    int thread_id;
+-    mem_pool *pool;
+-} thread_local_data;
+-
+-static pthread_key_t tls_key;
+-static pthread_once_t tls_init_once = PTHREAD_ONCE_INIT;
+-
+ threadpool_t* threadpool_create_in(mem_pool *mem_pool,
+                                    int cnt,
+@@ -76,9 +69,3 @@ int threadpool_add(threadpool_t *pool,
+ int threadpool_destroy(threadpool_t *pool, int flags);
+ 
+-void thread_local_data_init(threadpool_t *pool, pthread_t tid);
+-
+-thread_local_data* get_thread_local_data();
+-
+-void create_tls_key();
+-
+ #endif /* GARLIC_THREAD_POOL_H */
+--- a/src/parser/reader/reader.h
++++ b/src/parser/reader/reader.h
+@@ -14,13 +14,4 @@ static inline size_t jd_bin_read(jd_bin *bin, void *ptr, size_t size)
+ {
+     if (bin->cur_off + size > bin->buffer_size) {
+-        static int err_count = 0;
+-//        if (err_count < 10) {
+-//            fprintf(stderr, "[ERROR] jd_bin_read: reading past buffer end "
+-//                    "(off=%zu size=%zu buf_size=%zu)\n",
+-//                    bin->cur_off, size, bin->buffer_size);
+-//        } else if (err_count == 10) {
+-//            fprintf(stderr, "[ERROR] jd_bin_read: further overflows suppressed\n");
+-//        }
+-        err_count++;
+         return 0;
+     }

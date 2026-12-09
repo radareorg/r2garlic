@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/jd_context.h"
 #include "parser/dex/metadata.h"
 #include "parser/dex/dex.h"
 #include "dalvik/dex_decompile.h"
@@ -326,10 +327,8 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no file loaded");
 		return;
 	}
-	mem_init_pool ();
 	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
 	if (!meta) {
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
 		return;
 	}
@@ -337,7 +336,6 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to init DEX context");
 		return;
 	}
@@ -351,7 +349,6 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	}
 	if (found == -1) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_WARN ("r2garlic: no decompilable class found at current seek");
 		return;
 	}
@@ -362,14 +359,12 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	jsource_file *jf = dex_class_inside (dex, cf, NULL);
 	if (!jf || jf->parent != NULL) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
 		return;
 	}
 	jd_node *root = lget_obj_first (jf->blocks);
 	if (!root || !root->children) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
 		return;
 	}
@@ -390,7 +385,6 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 			}
 		}
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		return;
 	}
 	jd_node *matched_nodes[16] = { NULL };
@@ -411,7 +405,6 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 			}
 		}
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		return;
 	}
 	r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s Method: %s */\n", class_name, method_name);
@@ -450,7 +443,6 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	}
 	r_cons_println (core->cons, "}");
 	mem_pool_free (meta->pool);
-	mem_free_pool ();
 }
 
 static char *smali_class_to_string(jd_meta_dex *meta, dex_class_def *cf) {
@@ -462,62 +454,13 @@ static char *smali_class_to_string(jd_meta_dex *meta, dex_class_def *cf) {
 	return mem_stream_close (&ms);
 }
 
-#if defined(_WIN32) && !defined(__CYGWIN__)
-#include <io.h>
-#include <fcntl.h>
-#endif
-
 static char *dexdump_to_string(jd_meta_dex *meta) {
 	R2GarlicMemStream ms;
 	if (!mem_stream_open (&ms)) {
 		return NULL;
 	}
-#if defined(_WIN32) && !defined(__CYGWIN__)
-	// On Windows, stdout is defined as __acrt_iob_func(1), so it cannot be
-	// assigned to.  Instead, rebind file descriptor 1 to the memory stream's
-	// temporary file, run the dump, and restore the original afterwards.
-	intptr_t saved_fd = _dup (1);
-	if (saved_fd < 0) {
-		mem_stream_discard (&ms);
-		return NULL;
-	}
-	fflush (stdout);
-	_dup2 (_fileno (ms.stream), 1);
-	dexdump (meta);
-	fflush (stdout);
-	_dup2 ((int)saved_fd, 1);
-	_close ((int)saved_fd);
-	// rewind and slurp the temp file now that stdout is disengaged
-	if (fseek (ms.stream, 0, SEEK_END) != 0) {
-		mem_stream_discard (&ms);
-		return NULL;
-	}
-	const long len = ftell (ms.stream);
-	if (len < 0 || fseek (ms.stream, 0, SEEK_SET) != 0) {
-		mem_stream_discard (&ms);
-		return NULL;
-	}
-	char *out = malloc ((size_t)len + 1);
-	if (!out) {
-		mem_stream_discard (&ms);
-		return NULL;
-	}
-	if (len > 0 && fread (out, 1, (size_t)len, ms.stream) != (size_t)len) {
-		free (out);
-		mem_stream_discard (&ms);
-		return NULL;
-	}
-	out[len] = '\0';
-	mem_stream_discard (&ms);
-	return out;
-#else
-	FILE *real_stdout = stdout;
-	stdout = ms.stream;
-	dexdump (meta);
-	fflush (ms.stream);
-	stdout = real_stdout;
+	dexdump_to_stream (meta, ms.stream);
 	return mem_stream_close (&ms);
-#endif
 }
 
 static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
@@ -525,10 +468,8 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no file loaded");
 		return;
 	}
-	mem_init_pool ();
 	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
 	if (!meta) {
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
 		return;
 	}
@@ -536,7 +477,6 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to init DEX context");
 		return;
 	}
@@ -550,7 +490,6 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 	}
 	if (found == -1) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_WARN ("r2garlic: no decompilable class found at current seek");
 		return;
 	}
@@ -567,7 +506,6 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
 	}
 	mem_pool_free (meta->pool);
-	mem_free_pool ();
 }
 
 static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
@@ -575,10 +513,8 @@ static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no file loaded");
 		return;
 	}
-	mem_init_pool ();
 	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
 	if (!meta) {
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
 		return;
 	}
@@ -586,7 +522,6 @@ static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
 	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to init DEX context");
 		return;
 	}
@@ -608,7 +543,6 @@ static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
 		}
 	}
 	mem_pool_free (meta->pool);
-	mem_free_pool ();
 }
 
 static void cmd_dexdump(RCore *core, ut8 *file_buf, size_t file_size) {
@@ -616,10 +550,8 @@ static void cmd_dexdump(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no file loaded");
 		return;
 	}
-	mem_init_pool ();
 	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
 	if (!meta) {
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
 		return;
 	}
@@ -630,7 +562,6 @@ static void cmd_dexdump(RCore *core, ut8 *file_buf, size_t file_size) {
 		free (result);
 	}
 	mem_pool_free (meta->pool);
-	mem_free_pool ();
 }
 
 static void cmd_smali_class(RCore *core, ut8 *file_buf, size_t file_size) {
@@ -638,10 +569,8 @@ static void cmd_smali_class(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no file loaded");
 		return;
 	}
-	mem_init_pool ();
 	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
 	if (!meta) {
-		mem_free_pool ();
 		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
 		return;
 	}
@@ -665,7 +594,6 @@ static void cmd_smali_class(RCore *core, ut8 *file_buf, size_t file_size) {
 		R_LOG_WARN ("r2garlic: no class found at current address");
 	}
 	mem_pool_free (meta->pool);
-	mem_free_pool ();
 }
 
 static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
@@ -695,6 +623,13 @@ static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
 	} else {
 		free (fp);
 	}
+	jd_context decompiler;
+	if (!jd_context_init (&decompiler)) {
+		R_LOG_ERROR ("r2garlic: could not initialize the decompiler");
+		return true;
+	}
+	jd_context_scope scope;
+	jd_context_enter (&scope, &decompiler);
 	const char *arg = input + 4;
 	switch (*arg) {
 	case '\0':
@@ -718,6 +653,8 @@ static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
 		print_help (core);
 		break;
 	}
+	jd_context_leave (&scope);
+	jd_context_fini (&decompiler);
 	return true;
 }
 

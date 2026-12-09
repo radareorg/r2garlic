@@ -1,7 +1,7 @@
 [wrap-file]
-directory = garlic-c40b04ae4465b0658b87cb49a892f31a7204a5ae
-source_url = https://codeload.github.com/neocanable/garlic/tar.gz/c40b04ae4465b0658b87cb49a892f31a7204a5ae
-source_filename = garlic-c40b04ae4465b0658b87cb49a892f31a7204a5ae.tar.gz
-source_hash = 5458457537bdec116a402596b6ab817e7d418d92238ef6fb05aa7d58b0e5c476
+directory = neocanable-garlic-c40b04a
+source_url = https://codeload.github.com/neocanable/garlic/legacy.tar.gz/c40b04ae4465b0658b87cb49a892f31a7204a5ae
+source_filename = garlic-legacy-c40b04a.tar.gz
+source_hash = 5c3c9403afab4ea4d329bc35cd2de5bed0404cf7285045a4df0f9662780d7df0
 patch_directory = garlic
-diff_files = thread-local-pool.patch
+diff_files = decompiler-context.patch

@@ -58,6 +58,9 @@ if not r_core_dep.found()
   r_core_dep = r2_fallback_dep
 endif
 
+# Regenerate the build when the pinned archive or its patch list changes.
+fs = import('fs')
+fs.read('subprojects/garlic.wrap')
 garlic_dep = subproject('garlic').get_variable('garlic_dep')
 
 r2_plugindir = get_option('r2_plugindir')
