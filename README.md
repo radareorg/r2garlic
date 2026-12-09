@@ -6,11 +6,12 @@ radare2 plugin for the [Garlic](https://github.com/neocanable/garlic) DEX/Dalvik
 
 ## Build
 
+Install radare2 and Meson. Both build methods download the pinned Garlic source
+on the first build. Meson verifies the archive against `subprojects/garlic.wrap`.
+
 ```bash
-git clone https://github.com/neocanable/r2garlic.git
+git clone https://github.com/radareorg/r2garlic.git
 cd r2garlic
-git submodule init
-git submodule update
 make
 ```
 
@@ -49,6 +50,7 @@ The `r2plugin/` directory supports linking r2garlic inside radare2 via `libr/xps
 
 ```bash
 cd radare2
+make -C libr/xps/p/r2garlic garlic-source
 make -C libr/xps EXTERNAL_PLUGINS=r2garlic
 make -C libr/core
 ```

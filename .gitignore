@@ -13,5 +13,10 @@
 /build/
 /build-meson/
 
+# Downloaded Meson subprojects
+/subprojects/.wraplock
+/subprojects/garlic-*/
+/subprojects/packagecache/
+
 # r2pm binary packages
 /r2garlic-*.zip

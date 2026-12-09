@@ -27,8 +27,6 @@
 #include "libs/list/list.h"
 #include "libs/trie/trie_tree.h"
 
-extern jd_dex *dex_init(jd_meta_dex *meta, int thread_num);
-
 static void set_node_output_stream(jd_node *node, FILE *stream);
 
 static void set_source_file_output_stream(jsource_file *jf, FILE *stream) {
@@ -336,7 +334,7 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 		return;
 	}
 	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta, NULL, NULL);
+	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
 		mem_free_pool ();
@@ -535,7 +533,7 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 		return;
 	}
 	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta, NULL, NULL);
+	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
 		mem_free_pool ();
@@ -585,7 +583,7 @@ static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
 		return;
 	}
 	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta, NULL, NULL);
+	jd_dex *dex = dex_init_without_thread (meta);
 	if (!dex) {
 		mem_pool_free (meta->pool);
 		mem_free_pool ();

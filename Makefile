@@ -1,4 +1,10 @@
-GARLIC_SRC  = garlic/src
+GARLIC_WRAP = subprojects/garlic.wrap
+GARLIC_DIR := subprojects/$(shell sed -n 's/^directory = //p' $(GARLIC_WRAP))
+GARLIC_MANIFEST = subprojects/packagefiles/garlic/sources.txt
+GARLIC_C_SRCS := $(addprefix $(GARLIC_DIR)/,$(shell cat $(GARLIC_MANIFEST)))
+GARLIC_INCLUDES = $(GARLIC_DIR)/src $(sort $(dir $(GARLIC_C_SRCS)))
+GARLIC_READY = $(GARLIC_DIR)/meson.build
+MESON ?= meson
 
 R2_CFLAGS   ?= $(shell r2 -H R2_CFLAGS)
 R2_LDFLAGS  ?= $(shell r2 -H R2_LDFLAGS)
@@ -10,27 +16,7 @@ CC ?= gcc
 CFLAGS  = -Wall -Wextra -O2 -fPIC -fvisibility=default -std=c11
 CFLAGS += -D_GNU_SOURCE -DGARLIC_NO_MAIN
 CFLAGS += $(R2_CFLAGS)
-CFLAGS += -I$(GARLIC_SRC)
-CFLAGS += -I$(GARLIC_SRC)/common
-CFLAGS += -I$(GARLIC_SRC)/libs/memory
-CFLAGS += -I$(GARLIC_SRC)/libs/hashmap
-CFLAGS += -I$(GARLIC_SRC)/libs/list
-CFLAGS += -I$(GARLIC_SRC)/libs/bitset
-CFLAGS += -I$(GARLIC_SRC)/libs/queue
-CFLAGS += -I$(GARLIC_SRC)/libs/str
-CFLAGS += -I$(GARLIC_SRC)/libs/zip
-CFLAGS += -I$(GARLIC_SRC)/libs/threadpool
-CFLAGS += -I$(GARLIC_SRC)/libs/trie
-CFLAGS += -I$(GARLIC_SRC)/parser/class
-CFLAGS += -I$(GARLIC_SRC)/parser/dex
-CFLAGS += -I$(GARLIC_SRC)/parser/pe
-CFLAGS += -I$(GARLIC_SRC)/parser/reader
-CFLAGS += -I$(GARLIC_SRC)/dalvik
-CFLAGS += -I$(GARLIC_SRC)/decompiler
-CFLAGS += -I$(GARLIC_SRC)/decompiler/transformer
-CFLAGS += -I$(GARLIC_SRC)/jvm
-CFLAGS += -I$(GARLIC_SRC)/jar
-CFLAGS += -I$(GARLIC_SRC)/apk
+CFLAGS += $(addprefix -I,$(GARLIC_INCLUDES))
 CFLAGS += -Isrc
 
 CFLAGS += -Wno-unused-variable -Wno-unused-function -Wno-unused-parameter
@@ -38,34 +24,15 @@ CFLAGS += -Wno-unused-but-set-variable -Wno-implicit-function-declaration
 CFLAGS += -Wno-incompatible-pointer-types -Wno-misleading-indentation
 CFLAGS += -Wno-format-security
 
-LDFLAGS = -shared -fPIC $(R2_LDFLAGS) -lpthread
+LDFLAGS = -shared -fPIC $(R2_LDFLAGS)
+LDLIBS += -lpthread
 
 ifeq ($(R2_LIBEXT),dylib)
 LDFLAGS += -dynamiclib -undefined dynamic_lookup
 endif
-
-GARLIC_C_SRCS = $(filter-out $(GARLIC_SRC)/garlic.c, \
-	$(wildcard $(GARLIC_SRC)/common/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/memory/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/hashmap/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/list/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/bitset/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/queue/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/str/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/zip/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/threadpool/*.c) \
-	$(wildcard $(GARLIC_SRC)/libs/trie/*.c) \
-	$(wildcard $(GARLIC_SRC)/parser/class/*.c) \
-	$(wildcard $(GARLIC_SRC)/parser/dex/*.c) \
-	$(wildcard $(GARLIC_SRC)/parser/pe/*.c) \
-	$(wildcard $(GARLIC_SRC)/parser/reader/*.c) \
-	$(wildcard $(GARLIC_SRC)/dalvik/*.c) \
-	$(wildcard $(GARLIC_SRC)/decompiler/*.c) \
-	$(wildcard $(GARLIC_SRC)/decompiler/transformer/*.c) \
-	$(wildcard $(GARLIC_SRC)/jvm/*.c) \
-	$(wildcard $(GARLIC_SRC)/jar/*.c) \
-	$(wildcard $(GARLIC_SRC)/apk/*.c) \
-)
+ifeq ($(R2_LIBEXT),dll)
+LDLIBS += -lws2_32
+endif
 
 PLUGIN_SRC = src/r2garlic.c src/memstream.c
 
@@ -106,23 +73,34 @@ endif
 endif
 BINDIST_ZIP = r2garlic-$(shell r2 -qv)-$(R2PM_OS_SH)-$(R2PM_ARCH_SH)-$(R2PM_BITS_SH).zip
 
-.PHONY: all bindist clean install user-install user-uninstall help
+.PHONY: all garlic-source bindist clean install user-install user-uninstall help
 
 all: $(PLUGIN)
+
+garlic-source: $(GARLIC_READY)
+
+$(GARLIC_READY):
+	$(MESON) subprojects download garlic
+
+# Make must know how to obtain the source prerequisites on the first build.
+ifeq ($(wildcard $(GARLIC_READY)),)
+$(GARLIC_C_SRCS): | $(GARLIC_READY)
+endif
 
 fmt:
 	clang-format-radare2 src/*.c src/*.h
 
 $(PLUGIN): $(PLUGIN_OBJ) libgarlic.a
-	$(CC) $(LDFLAGS) -o $@ $(PLUGIN_OBJ) -L. -lgarlic
+	$(CC) $(LDFLAGS) -o $@ $(PLUGIN_OBJ) -L. -lgarlic $(LDLIBS)
 
-libgarlic.a: $(GARLIC_OBJS)
-	ar rcs $@ $^
+libgarlic.a: $(GARLIC_OBJS) $(GARLIC_WRAP) $(GARLIC_MANIFEST)
+	$(RM) $@
+	ar rcs $@ $(GARLIC_OBJS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(PLUGIN_OBJ): src/r2garlic.h src/memstream.h
+$(PLUGIN_OBJ): src/r2garlic.h src/memstream.h $(GARLIC_WRAP) | $(GARLIC_READY)
 
 ifeq ($(R2_LIBEXT),dll)
 clean:
@@ -160,6 +138,7 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  all            Build the plugin (default)"
+	@echo "  garlic-source  Download the pinned Garlic sources"
 	@echo "  clean          Remove build artifacts"
 	@echo "  bindist        Create the r2pm binary package zip (plugins only)"
 	@echo "  user-install   Install plugin to radare2 user plugins directory"
