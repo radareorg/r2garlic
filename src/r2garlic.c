@@ -79,6 +79,8 @@ static const char *help_msg[] = {
 	"",
 	"Config:",
 	"  e r2garlic.show_imports=false  Hide imports in pd:G output",
+	"  e r2garlic.cache=false         Parse the DEX again on every call",
+	"  e r2garlic.cache.classes=16    Decompiled classes kept between calls",
 	"",
 	"Only works on DEX files (format=dex, arch=dalvik).",
 	NULL
@@ -322,49 +324,172 @@ static char *decompile_method_to_string(jsource_file *jf, jd_node *method_node) 
 	return mem_stream_close (&ms);
 }
 
-static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
-	if (!file_buf || file_size == 0) {
-		R_LOG_WARN ("r2garlic: no file loaded");
-		return;
-	}
-	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
-	if (!meta) {
-		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
-		return;
-	}
-	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta);
-	if (!dex) {
-		mem_pool_free (meta->pool);
-		R_LOG_ERROR ("r2garlic: failed to init DEX context");
-		return;
-	}
-	int found = -1;
-	char r2_class[256] = { 0 };
-	if (get_r2_class_name (core, r2_class, sizeof (r2_class))) {
-		found = find_class_by_name (meta, r2_class);
-	}
-	if (found == -1) {
-		found = find_class_at_seek (meta, core->addr);
-	}
-	if (found == -1) {
-		mem_pool_free (meta->pool);
-		R_LOG_WARN ("r2garlic: no decompilable class found at current seek");
-		return;
-	}
-	dex_class_def *cf = &meta->class_defs[found];
-	char method_name[256] = { 0 };
-	bool has_method = get_r2_method_name (core, method_name, sizeof (method_name));
+// A parsed DEX stays alive between calls: parsing it and the lambda scan in
+// dex_init are most of the cost of a single pd:G.  The decompiled classes are
+// kept in a small LRU, each in its own pool, so that the other methods of the
+// same class do not decompile it again.
+#define GARLIC_CLASS_CACHE_MAX 64
 
-	jsource_file *jf = dex_class_inside (dex, cf, NULL);
-	if (!jf || jf->parent != NULL) {
-		mem_pool_free (meta->pool);
-		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
+typedef struct {
+	mem_pool *pool; // owns the jsource_file and what writing it allocates
+	jsource_file *jf;
+	int index;
+	ut64 used;
+} GarlicClass;
+
+struct GarlicDex {
+	jd_context jc;
+	mem_pool *pool; // parse and init allocations that outlive a call
+	jd_meta_dex *meta;
+	jd_dex *dex;
+	GarlicClass classes[GARLIC_CLASS_CACHE_MAX];
+	int nclasses;
+	ut64 tick;
+};
+
+typedef struct GarlicDex GarlicDex;
+
+static void garlic_class_drop(GarlicClass *gc) {
+	mem_pool_free (gc->pool);
+	memset (gc, 0, sizeof (*gc));
+}
+
+static void garlic_dex_free(GarlicContext *ctx) {
+	GarlicDex *gd = ctx->gd;
+	if (!gd) {
 		return;
 	}
+	int i;
+	for (i = 0; i < GARLIC_CLASS_CACHE_MAX; i++) {
+		garlic_class_drop (&gd->classes[i]);
+	}
+	mem_pool *meta_pool = gd->meta? gd->meta->pool: NULL;
+	mem_pool_free (gd->pool);
+	mem_pool_free (meta_pool);
+	jd_context_fini (&gd->jc);
+	free (gd);
+	ctx->gd = NULL;
+}
+
+static GarlicDex *garlic_dex_get(GarlicContext *ctx, RCore *core) {
+	if (ctx->gd) {
+		return ctx->gd;
+	}
+	if (!ctx->file_buf || ctx->file_size == 0) {
+		R_LOG_WARN ("r2garlic: no file loaded");
+		return NULL;
+	}
+	GarlicDex *gd = R_NEW0 (GarlicDex);
+	if (!gd) {
+		return NULL;
+	}
+	if (!jd_context_init (&gd->jc)) {
+		free (gd);
+		R_LOG_ERROR ("r2garlic: could not initialize the decompiler");
+		return NULL;
+	}
+	const int nclasses = (int)r_config_get_i (core->config, "r2garlic.cache.classes");
+	gd->nclasses = R_MAX (1, R_MIN (nclasses, GARLIC_CLASS_CACHE_MAX));
+	ctx->gd = gd;
+	jd_context_scope scope;
+	jd_context_enter (&scope, &gd->jc);
+	gd->meta = parse_dex_from_buffer ((char *)ctx->file_buf, ctx->file_size);
+	// what the parser took from the scratch pool is referenced by meta
+	gd->pool = scope.pool;
+	scope.pool = NULL;
+	jd_context_leave (&scope);
+	if (!gd->meta) {
+		garlic_dex_free (ctx);
+		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
+		return NULL;
+	}
+	gd->meta->source_dir = NULL;
+	return gd;
+}
+
+// must run inside a scope: the dex is built in the pool that lives with gd
+static bool garlic_dex_ensure(GarlicDex *gd) {
+	if (!gd->dex) {
+		jd_context_scope *scope = jd_context_current_scope ();
+		mem_pool *call_pool = scope->pool;
+		scope->pool = gd->pool;
+		gd->dex = dex_init_without_thread (gd->meta);
+		gd->pool = scope->pool;
+		scope->pool = call_pool;
+	}
+	if (!gd->dex) {
+		R_LOG_ERROR ("r2garlic: failed to init DEX context");
+		return false;
+	}
+	return true;
+}
+
+static GarlicClass *garlic_class_open(GarlicDex *gd, int index) {
+	GarlicClass *victim = NULL;
+	int i;
+	for (i = 0; i < gd->nclasses; i++) {
+		GarlicClass *gc = &gd->classes[i];
+		if (gc->pool && gc->index == index) {
+			gc->used = ++gd->tick;
+			return gc;
+		}
+		if (!gc->pool) {
+			if (!victim || victim->pool) {
+				victim = gc;
+			}
+		} else if (!victim || (victim->pool && gc->used < victim->used)) {
+			victim = gc;
+		}
+	}
+	garlic_class_drop (victim);
+	jd_context_scope *scope = jd_context_current_scope ();
+	mem_pool *call_pool = scope->pool;
+	scope->pool = mem_create_pool ();
+	jsource_file *jf = dex_class_inside (gd->dex, &gd->meta->class_defs[index], NULL);
+	victim->pool = scope->pool;
+	scope->pool = call_pool;
+	if (!jf || jf->parent != NULL) {
+		garlic_class_drop (victim);
+		return NULL;
+	}
+	victim->jf = jf;
+	victim->index = index;
+	victim->used = ++gd->tick;
+	return victim;
+}
+
+// whatever is allocated while using a cached class has to live as long as it
+static mem_pool *garlic_class_enter(GarlicClass *gc) {
+	jd_context_scope *scope = jd_context_current_scope ();
+	mem_pool *call_pool = scope->pool;
+	scope->pool = gc->pool;
+	return call_pool;
+}
+
+static void garlic_class_leave(GarlicClass *gc, mem_pool *call_pool) {
+	jd_context_scope *scope = jd_context_current_scope ();
+	gc->pool = scope->pool;
+	scope->pool = call_pool;
+}
+
+static void emit_class_source(RCore *core, jsource_file *jf) {
+	R2GarlicMemStream ms;
+	if (mem_stream_open (&ms)) {
+		set_source_file_output_stream (jf, ms.stream);
+		writter_for_class (jf, NULL);
+		set_source_file_output_stream (jf, NULL);
+		char *result = mem_stream_close (&ms);
+		if (result) {
+			r_cons_print (core->cons, result);
+			r_cons_newline (core->cons);
+			free (result);
+		}
+	}
+}
+
+static void emit_method(RCore *core, jd_meta_dex *meta, dex_class_def *cf, jsource_file *jf, bool has_method, const char *method_name) {
 	jd_node *root = lget_obj_first (jf->blocks);
 	if (!root || !root->children) {
-		mem_pool_free (meta->pool);
 		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
 		return;
 	}
@@ -372,19 +497,7 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	find_class_name_from_type (meta, cf->class_idx, class_name, sizeof (class_name));
 	if (!has_method) {
 		r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s */\n", class_name);
-		R2GarlicMemStream ms;
-		if (mem_stream_open (&ms)) {
-			set_source_file_output_stream (jf, ms.stream);
-			writter_for_class (jf, NULL);
-			set_source_file_output_stream (jf, NULL);
-			char *result = mem_stream_close (&ms);
-			if (result) {
-				r_cons_print (core->cons, result);
-				r_cons_newline (core->cons);
-				free (result);
-			}
-		}
-		mem_pool_free (meta->pool);
+		emit_class_source (core, jf);
 		return;
 	}
 	jd_node *matched_nodes[16] = { NULL };
@@ -392,19 +505,7 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 	find_method_nodes (root, method_name, matched_nodes, &match_count, 16);
 	if (match_count == 0) {
 		r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s (method: %s not found) */\n", class_name, method_name);
-		R2GarlicMemStream ms;
-		if (mem_stream_open (&ms)) {
-			set_source_file_output_stream (jf, ms.stream);
-			writter_for_class (jf, NULL);
-			set_source_file_output_stream (jf, NULL);
-			char *result = mem_stream_close (&ms);
-			if (result) {
-				r_cons_print (core->cons, result);
-				r_cons_newline (core->cons);
-				free (result);
-			}
-		}
-		mem_pool_free (meta->pool);
+		emit_class_source (core, jf);
 		return;
 	}
 	r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s Method: %s */\n", class_name, method_name);
@@ -434,7 +535,8 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 			free (result);
 		}
 	}
-	for (int i = 0; i < match_count; i++) {
+	int i;
+	for (i = 0; i < match_count; i++) {
 		char *method_result = decompile_method_to_string (jf, matched_nodes[i]);
 		if (method_result) {
 			r_cons_print (core->cons, method_result);
@@ -442,8 +544,42 @@ static void cmd_decompile_method(RCore *core, ut8 *file_buf, size_t file_size) {
 		}
 	}
 	r_cons_println (core->cons, "}");
-	mem_pool_free (meta->pool);
 }
+
+static int find_class_for_seek(RCore *core, jd_meta_dex *meta) {
+	int found = -1;
+	char r2_class[256] = { 0 };
+	if (get_r2_class_name (core, r2_class, sizeof (r2_class))) {
+		found = find_class_by_name (meta, r2_class);
+	}
+	if (found == -1) {
+		found = find_class_at_seek (meta, core->addr);
+	}
+	return found;
+}
+
+static void cmd_decompile_method(RCore *core, GarlicDex *gd) {
+	if (!garlic_dex_ensure (gd)) {
+		return;
+	}
+	jd_meta_dex *meta = gd->meta;
+	const int found = find_class_for_seek (core, meta);
+	if (found == -1) {
+		R_LOG_WARN ("r2garlic: no decompilable class found at current seek");
+		return;
+	}
+	char method_name[256] = { 0 };
+	bool has_method = get_r2_method_name (core, method_name, sizeof (method_name));
+	GarlicClass *gc = garlic_class_open (gd, found);
+	if (!gc) {
+		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
+		return;
+	}
+	mem_pool *call_pool = garlic_class_enter (gc);
+	emit_method (core, meta, &meta->class_defs[found], gc->jf, has_method, method_name);
+	garlic_class_leave (gc, call_pool);
+}
+
 
 static char *smali_class_to_string(jd_meta_dex *meta, dex_class_def *cf) {
 	R2GarlicMemStream ms;
@@ -463,33 +599,13 @@ static char *dexdump_to_string(jd_meta_dex *meta) {
 	return mem_stream_close (&ms);
 }
 
-static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
-	if (!file_buf || file_size == 0) {
-		R_LOG_WARN ("r2garlic: no file loaded");
+static void cmd_decompile_class(RCore *core, GarlicDex *gd) {
+	if (!garlic_dex_ensure (gd)) {
 		return;
 	}
-	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
-	if (!meta) {
-		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
-		return;
-	}
-	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta);
-	if (!dex) {
-		mem_pool_free (meta->pool);
-		R_LOG_ERROR ("r2garlic: failed to init DEX context");
-		return;
-	}
-	int found = -1;
-	char r2_class[256] = { 0 };
-	if (get_r2_class_name (core, r2_class, sizeof (r2_class))) {
-		found = find_class_by_name (meta, r2_class);
-	}
+	jd_meta_dex *meta = gd->meta;
+	const int found = find_class_for_seek (core, meta);
 	if (found == -1) {
-		found = find_class_at_seek (meta, core->addr);
-	}
-	if (found == -1) {
-		mem_pool_free (meta->pool);
 		R_LOG_WARN ("r2garlic: no decompilable class found at current seek");
 		return;
 	}
@@ -497,7 +613,7 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 	char class_name[256] = { 0 };
 	find_class_name_from_type (meta, cf->class_idx, class_name, sizeof (class_name));
 	r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s */\n", class_name);
-	char *result = decompile_class_to_string (dex, cf);
+	char *result = decompile_class_to_string (gd->dex, cf);
 	if (result) {
 		r_cons_print (core->cons, result);
 		r_cons_newline (core->cons);
@@ -505,29 +621,17 @@ static void cmd_decompile_class(RCore *core, ut8 *file_buf, size_t file_size) {
 	} else {
 		R_LOG_ERROR ("r2garlic: decompilation failed for this class");
 	}
-	mem_pool_free (meta->pool);
 }
 
-static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
-	if (!file_buf || file_size == 0) {
-		R_LOG_WARN ("r2garlic: no file loaded");
+static void cmd_decompile_all(RCore *core, GarlicDex *gd) {
+	if (!garlic_dex_ensure (gd)) {
 		return;
 	}
-	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
-	if (!meta) {
-		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
-		return;
-	}
-	meta->source_dir = NULL;
-	jd_dex *dex = dex_init_without_thread (meta);
-	if (!dex) {
-		mem_pool_free (meta->pool);
-		R_LOG_ERROR ("r2garlic: failed to init DEX context");
-		return;
-	}
+	jd_meta_dex *meta = gd->meta;
 	r_cons_println (core->cons, "[r2garlic] Decompiling all classes...");
 	dex_header *hdr = meta->header;
-	for (int i = 0; i < (int)hdr->class_defs_size; i++) {
+	int i;
+	for (i = 0; i < (int)hdr->class_defs_size; i++) {
 		dex_class_def *cf = &meta->class_defs[i];
 		if (cf->is_inner || cf->is_anonymous) {
 			continue;
@@ -535,57 +639,28 @@ static void cmd_decompile_all(RCore *core, ut8 *file_buf, size_t file_size) {
 		char class_name[256] = { 0 };
 		find_class_name_from_type (meta, cf->class_idx, class_name, sizeof (class_name));
 		r_cons_printf (core->cons, "\n/* ===== %s ===== */\n", class_name);
-		char *result = decompile_class_to_string (dex, cf);
+		char *result = decompile_class_to_string (gd->dex, cf);
 		if (result) {
 			r_cons_print (core->cons, result);
 			r_cons_newline (core->cons);
 			free (result);
 		}
 	}
-	mem_pool_free (meta->pool);
 }
 
-static void cmd_dexdump(RCore *core, ut8 *file_buf, size_t file_size) {
-	if (!file_buf || file_size == 0) {
-		R_LOG_WARN ("r2garlic: no file loaded");
-		return;
-	}
-	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
-	if (!meta) {
-		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
-		return;
-	}
-	meta->source_dir = NULL;
-	char *result = dexdump_to_string (meta);
+static void cmd_dexdump(RCore *core, GarlicDex *gd) {
+	char *result = dexdump_to_string (gd->meta);
 	if (result) {
 		r_cons_print (core->cons, result);
 		free (result);
 	}
-	mem_pool_free (meta->pool);
 }
 
-static void cmd_smali_class(RCore *core, ut8 *file_buf, size_t file_size) {
-	if (!file_buf || file_size == 0) {
-		R_LOG_WARN ("r2garlic: no file loaded");
-		return;
-	}
-	jd_meta_dex *meta = parse_dex_from_buffer ((char *)file_buf, file_size);
-	if (!meta) {
-		R_LOG_ERROR ("r2garlic: failed to parse DEX file");
-		return;
-	}
-	meta->source_dir = NULL;
-	int found = -1;
-	char r2_class[256] = { 0 };
-	if (get_r2_class_name (core, r2_class, sizeof (r2_class))) {
-		found = find_class_by_name (meta, r2_class);
-	}
-	if (found == -1) {
-		found = find_class_at_seek (meta, core->addr);
-	}
+static void cmd_smali_class(RCore *core, GarlicDex *gd) {
+	jd_meta_dex *meta = gd->meta;
+	const int found = find_class_for_seek (core, meta);
 	if (found >= 0) {
-		dex_class_def *cf = &meta->class_defs[found];
-		char *result = smali_class_to_string (meta, cf);
+		char *result = smali_class_to_string (meta, &meta->class_defs[found]);
 		if (result) {
 			r_cons_print (core->cons, result);
 			free (result);
@@ -593,7 +668,6 @@ static void cmd_smali_class(RCore *core, ut8 *file_buf, size_t file_size) {
 	} else {
 		R_LOG_WARN ("r2garlic: no class found at current address");
 	}
-	mem_pool_free (meta->pool);
 }
 
 static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
@@ -612,8 +686,24 @@ static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
 	if (!ctx) {
 		return false;
 	}
+	const char *arg = input + 4;
+	switch (*arg) {
+	case '\0':
+	case ' ':
+	case 'c':
+	case 'a':
+	case 'i':
+	case 's':
+		break;
+	case '?':
+	default:
+		print_help (core);
+		return true;
+	}
 	char *fp = get_file_path (core);
 	if (!ctx->file_path || !fp || strcmp (ctx->file_path, fp? fp: "") != 0) {
+		// the parsed dex points into the file buffer
+		garlic_dex_free (ctx);
 		free (ctx->file_path);
 		ctx->file_path = fp;
 		free (ctx->file_buf);
@@ -623,40 +713,37 @@ static bool r2garlic_call(RCorePluginSession *cps, const char *input) {
 	} else {
 		free (fp);
 	}
-	jd_context decompiler;
-	if (!jd_context_init (&decompiler)) {
-		R_LOG_ERROR ("r2garlic: could not initialize the decompiler");
+	GarlicDex *gd = garlic_dex_get (ctx, core);
+	if (!gd) {
 		return true;
 	}
 	jd_context_scope scope;
-	jd_context_enter (&scope, &decompiler);
-	const char *arg = input + 4;
+	jd_context_enter (&scope, &gd->jc);
 	switch (*arg) {
 	case '\0':
 	case ' ':
-		cmd_decompile_method (core, ctx->file_buf, ctx->file_size);
+		cmd_decompile_method (core, gd);
 		break;
 	case 'c':
-		cmd_decompile_class (core, ctx->file_buf, ctx->file_size);
+		cmd_decompile_class (core, gd);
 		break;
 	case 'a':
-		cmd_decompile_all (core, ctx->file_buf, ctx->file_size);
+		cmd_decompile_all (core, gd);
 		break;
 	case 'i':
-		cmd_dexdump (core, ctx->file_buf, ctx->file_size);
+		cmd_dexdump (core, gd);
 		break;
 	case 's':
-		cmd_smali_class (core, ctx->file_buf, ctx->file_size);
-		break;
-	case '?':
-	default:
-		print_help (core);
+		cmd_smali_class (core, gd);
 		break;
 	}
 	jd_context_leave (&scope);
-	jd_context_fini (&decompiler);
+	if (!r_config_get_b (core->config, "r2garlic.cache")) {
+		garlic_dex_free (ctx);
+	}
 	return true;
 }
+
 
 static bool r2garlic_init(RCorePluginSession *cps) {
 	RCore *core = cps? cps->core: NULL;
@@ -673,6 +760,8 @@ static bool r2garlic_init(RCorePluginSession *cps) {
 	r_config_lock (cfg, false);
 	r_config_set (cfg, "r2garlic.threads", "1");
 	r_config_set (cfg, "r2garlic.show_imports", "true");
+	r_config_set (cfg, "r2garlic.cache", "true");
+	r_config_set (cfg, "r2garlic.cache.classes", "16");
 	r_config_lock (cfg, true);
 	return true;
 }
@@ -683,6 +772,7 @@ static bool r2garlic_fini(RCorePluginSession *cps) {
 	}
 	GarlicContext *ctx = (GarlicContext *)cps->data;
 	if (ctx) {
+		garlic_dex_free (ctx);
 		free (ctx->file_path);
 		free (ctx->file_buf);
 		free (ctx);
