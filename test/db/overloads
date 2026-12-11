@@ -1,0 +1,20 @@
+NAME=pd:G decompiles only the overload at the seek
+FILE=bins/org.radare.radare2installer.dex
+CMDS=<<EOF
+.!echo L $R2GARLIC
+s 0x000145d0
+pd:G~void log(
+s 0x000145ec
+pd:G~void log(
+s 0x00014608
+pd:G~void log(
+s 0x00014624
+pd:G~void log(
+EOF
+EXPECT=<<EOF
+    public static void log(String msg) {
+    public static void log(String msg, int type, Exception e) {
+    public static void log(String TAG, String msg) {
+    public static void log(String TAG, String msg, int type, Exception e) {
+EOF
+RUN

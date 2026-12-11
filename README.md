@@ -61,6 +61,14 @@ make -C libr/core
 make user-uninstall
 ```
 
+## Test
+
+```bash
+make test
+```
+
+Runs the r2r tests in `test/db` against the plugin just built (needs `r2r`).
+
 ## Usage
 
 ### Commands

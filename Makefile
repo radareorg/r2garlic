@@ -73,7 +73,7 @@ endif
 endif
 BINDIST_ZIP = r2garlic-$(shell r2 -qv)-$(R2PM_OS_SH)-$(R2PM_ARCH_SH)-$(R2PM_BITS_SH).zip
 
-.PHONY: all garlic-source bindist clean install user-install user-uninstall help
+.PHONY: all garlic-source bindist clean install user-install user-uninstall help test
 
 all: $(PLUGIN)
 
@@ -86,6 +86,10 @@ $(GARLIC_READY):
 ifeq ($(wildcard $(GARLIC_READY)),)
 $(GARLIC_C_SRCS): | $(GARLIC_READY)
 endif
+
+# r2r tests load the plugin just built, never the installed one
+test: $(PLUGIN)
+	cd test && R2GARLIC=$(CURDIR)/$(PLUGIN) r2r -L db
 
 fmt:
 	clang-format-radare2 src/*.c src/*.h
