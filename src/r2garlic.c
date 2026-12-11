@@ -283,6 +283,28 @@ static bool get_r2_method_name(RCore *core, char *out, size_t out_size) {
 	return true;
 }
 
+// the method whose instructions start at addr: code_off points at the code item, its insns are 16 bytes in
+static jd_node *find_method_at(jd_node *node, ut64 addr) {
+	if (!node || !node->children) {
+		return NULL;
+	}
+	if (node->type == JD_NODE_METHOD && node->data) {
+		jd_method *m = (jd_method *)node->data;
+		const encoded_method *em = m->meta_method;
+		if (m->type == JD_TYPE_DALVIK && em && em->code_off && (em->code_off == addr || em->code_off + 16 == addr)) {
+			return (method_is_lambda (m) || method_is_hide (m))? NULL: node;
+		}
+	}
+	size_t i;
+	for (i = 0; i < node->children->size; i++) {
+		jd_node *hit = find_method_at (lget_obj (node->children, i), addr);
+		if (hit) {
+			return hit;
+		}
+	}
+	return NULL;
+}
+
 static void find_method_nodes(jd_node *node, const char *method_name, jd_node **result, int *result_count, int max_results) {
 	if (!node || !node->children || *result_count >= max_results) {
 		return;
@@ -502,7 +524,13 @@ static void emit_method(RCore *core, jd_meta_dex *meta, dex_class_def *cf, jsour
 	}
 	jd_node *matched_nodes[16] = { NULL };
 	int match_count = 0;
-	find_method_nodes (root, method_name, matched_nodes, &match_count, 16);
+	// overloads share a name: the method at the seek wins, all of them otherwise
+	matched_nodes[0] = find_method_at (root, core->addr);
+	if (matched_nodes[0]) {
+		match_count = 1;
+	} else {
+		find_method_nodes (root, method_name, matched_nodes, &match_count, 16);
+	}
 	if (match_count == 0) {
 		r_cons_printf (core->cons, "/* Decompiled by r2garlic (Garlic) - Class: %s (method: %s not found) */\n", class_name, method_name);
 		emit_class_source (core, jf);
