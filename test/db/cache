@@ -1,0 +1,25 @@
+NAME=pd:G keeps the right class across calls and a reopen
+FILE=bins/org.radare.radare2installer.dex
+CMDS=<<EOF
+.!echo L $R2GARLIC
+s 0x0000cd28
+pd:G~class:,setDebug(
+s 0x000145d0
+pd:G~class:,log(String msg)
+s 0x0000cd28
+pd:G~class:,setDebug(
+oo
+s 0x0000cd28
+pd:G~class:,setDebug(
+EOF
+EXPECT=<<EOF
+// class: com/ice/tar/FastTarStream
+    public void setDebug(boolean bool0) {
+// class: com/stericson/RootTools/RootTools
+    public static void log(String msg) {
+// class: com/ice/tar/FastTarStream
+    public void setDebug(boolean bool0) {
+// class: com/ice/tar/FastTarStream
+    public void setDebug(boolean bool0) {
+EOF
+RUN
